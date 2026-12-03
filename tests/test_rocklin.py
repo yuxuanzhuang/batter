@@ -206,6 +206,8 @@ def test_topology_only_neutral_and_membrane(tmp_path, monkeypatch):
     }
     u.residues[4].resname = "POPC"
     with pytest.raises(ValueError, match="unsupported for membrane"):
+        rocklin.run_rocklin_correction(u, "CL", u.dimensions[:3], -1, 2, 310, "TIP3P")
+    with pytest.raises(ValueError, match="unsupported for membrane"):
         rocklin.component_charging_correction(tmp_path, "f", "cl", 310, "TIP3P")
 
 

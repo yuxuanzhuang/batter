@@ -49,9 +49,26 @@ def run_rocklin_correction(
     universe, mol_name, box, lig_netq, other_netq, temp, water_model
 ):
     """Return the correction to aqueous ligand charging in kcal/mol."""
+    if _is_membrane(
+        r.resname for r in universe.residues if r.resname.upper() != mol_name.upper()
+    ):
+        raise ValueError("Rocklin correction is unsupported for membrane simulations.")
+    topology_path = Path(str(universe.filename or ""))
+    radii = (
+        _amber_radii(topology_path)
+        if topology_path.suffix.lower() in {".prmtop", ".parm7"}
+        else None
+    )
     return _charging_data(
-        universe, mol_name, box, lig_netq, other_netq, temp, water_model
+        universe, mol_name, box, lig_netq, other_netq, temp, water_model, radii=radii
     )["charging_kcal_mol"]
+
+
+def _amber_radii(path):
+    import parmed
+
+    topology = parmed.load_file(str(path))
+    return np.asarray([a.sigma / 2 if a.epsilon > 0 else 0.0 for a in topology.atoms])
 
 
 def _charging_data(
@@ -286,8 +303,6 @@ def component_charging_correction(
     fe_root, comp, mol, temperature, water_model, *, mobile_ions=("Na+", "Cl-")
 ):
     """Reconstruct the fully charged physical endpoint of a BATTER DD charge leg."""
-    import parmed
-
     component_dir = Path(fe_root) / comp
     seed = component_dir / f"{comp}-1"
     universe = mda.Universe(str(seed / "full.prmtop"))
@@ -340,8 +355,6 @@ def component_charging_correction(
         raise ValueError(
             f"No recognized explicit water in aqueous Rocklin component {comp}."
         )
-    top = parmed.load_file(str(seed / "full.prmtop"))
-    radii = np.asarray([a.sigma / 2 if a.epsilon > 0 else 0.0 for a in top.atoms])
     data = _charging_data(
         universe,
         mol,
@@ -350,7 +363,7 @@ def component_charging_correction(
         other_charge,
         temperature,
         water_model,
-        radii=radii,
+        radii=_amber_radii(seed / "full.prmtop"),
         ligand_resindex=physical.ix,
         omit_resindices=omit,
         mobile_ions=mobile_ions,
