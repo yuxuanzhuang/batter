@@ -222,7 +222,7 @@ if ! should_skip_eq_step "Minimization" "mini.rst7"; then
     BATTER_ALLOW_NUMERIC_RESTART_RECOVERY=1 \
         check_sim_failure "Minimization" "$log_file" mini.rst7
 
-    if ! check_min_energy "mini.out" -1000; then
+    if [[ $equil_profile == batter ]] && ! check_min_energy "mini.out" -1000; then
         echo "[WARN] CUDA minimization energy did not pass threshold; CPU Minimization 2 will validate and relax mini.rst7."
     fi
 else
@@ -231,26 +231,56 @@ else
     fi
 fi
 
-if ! should_skip_eq_step "Minimization 2" "mini2.rst7"; then
+run_cpu_minimum() {
+    local coord=$1 stem=$2
+    if [[ ${SLURM_JOB_CPUS_PER_NODE:-1} -gt 1 ]]; then
+        print_and_run "$MPI_EXEC --oversubscribe -np ${SLURM_JOB_CPUS_PER_NODE:-1} $PMEMD_CPU_MPI_EXEC -O -i $mini_input -p $PRMTOP_MERGED -c $coord -o $stem.out -r $stem.rst7 -x $stem.nc -ref $INPCRD >> \"$log_file\" 2>&1"
+    else
+        print_and_run "$PMEMD_CPU_EXEC -O -i $mini_input -p $PRMTOP_MERGED -c $coord -o $stem.out -r $stem.rst7 -x $stem.nc -ref $INPCRD >> \"$log_file\" 2>&1"
+    fi
+    check_sim_failure "Minimization 2" "$log_file" "$stem.rst7" "$coord" "$retry_count"
+    if [[ $equil_profile != batter ]]; then
+        python -m batter._internal.ops.equil_profile seal-min "$stem" ||
+            mark_failed_and_exit "[ERROR] Minimization failed the final gradient or restart check. Inspect $stem.out."
+    fi
+}
+
+recheck_geometry=0
+if ! should_skip_eq_step "Minimization 2" "mini2.rst7" ||
+        { [[ $equil_profile != batter ]] && ! python -m batter._internal.ops.equil_profile verify-min mini2; }; then
+    if [[ $equil_profile != batter && -e profile-1.complete.json ]]; then
+        mark_failed_and_exit "[ERROR] Minimized reference changed after equilibration started. Use a fresh execution."
+    fi
     require_nonempty_file_or_attempt_fail "mini.rst7" "[ERROR] Missing mini.rst7; cannot continue to Minimization 2."
     echo "[INFO] Running CPU Minimization 2 to validate and relax the CUDA restart."
-    if [[ ${SLURM_JOB_CPUS_PER_NODE:-1} -gt 1 ]]; then
-        print_and_run "$MPI_EXEC --oversubscribe -np ${SLURM_JOB_CPUS_PER_NODE:-1} $PMEMD_CPU_MPI_EXEC -O -i $mini_input -p $PRMTOP_MERGED -c mini.rst7 -o mini2.out -r mini2.rst7 -x mini2.nc -ref $INPCRD >> \"$log_file\" 2>&1"
-    else
-        print_and_run "$PMEMD_CPU_EXEC -O -i $mini_input -p $PRMTOP_MERGED -c mini.rst7 -o mini2.out -r mini2.rst7 -x mini2.nc -ref $INPCRD >> \"$log_file\" 2>&1"
-    fi
-    check_sim_failure "Minimization 2" "$log_file" mini2.rst7 mini.rst7 "$retry_count"
+    run_cpu_minimum mini.rst7 mini2
+    if [[ $equil_profile != batter ]]; then recheck_geometry=1; fi
 fi
 
 # ---------------- Equilibration ----------------
-if ! should_skip_eq_step "NVT preparation" "eqnvt.rst7"; then
+if [[ $recheck_geometry == 1 ]] || ! should_skip_eq_step "NVT preparation" "eqnvt.rst7"; then
     require_nonempty_file_or_attempt_fail "mini2.rst7" "[ERROR] Missing mini2.rst7; cannot continue to NVT preparation."
     rm -f RING_PENETRATION_REPAIRED
     run_penetration_check "mini2.rst7"
 
     if [[ -f RING_PENETRATION ]]; then
         echo "Ligand ring penetration detected after minimization; attempting local repair before NVT."
-        run_penetration_check "mini2.rst7" --repair
+        if [[ $equil_profile == batter ]]; then
+            run_penetration_check "mini2.rst7" --repair
+        else
+            cp mini2.rst7 ring-input.rst7
+            run_penetration_check ring-input.rst7 --repair
+            run_cpu_minimum ring-input.rst7 ring-min
+            run_penetration_check ring-min.rst7
+            if [[ -f RING_PENETRATION ]]; then
+                mark_failed_and_exit "Ring penetration persists after repair and minimization."
+            fi
+            mv ring-min.out mini2.out
+            mv ring-min.rst7 mini2.rst7
+            if [[ -e ring-min.complete.json ]]; then
+                mv ring-min.complete.json mini2.complete.json
+            fi
+        fi
         run_penetration_check "mini2.rst7"
     fi
     if [[ -f RING_PENETRATION ]]; then

@@ -133,3 +133,30 @@ def test_sphingomyelin_trans_sphingosine_keeps_its_force_field_geometry():
     groups = profile._atom_groups(structure, "LIG", profile._lipid_names(["PSM"]), set())
     assert groups["heads"] == [1]
     assert groups["torsions"] == []
+
+
+def test_final_minimum_requires_complete_finite_summary():
+    from batter._internal.ops.equil_profile import final_minimum
+
+    header = "NSTEP ENERGY RMS GMAX NAME NUMBER\n"
+    data = header + "500 -1.8E5 1.23E0 2.0E1 H2 9\n"
+    with pytest.raises(ValueError, match="Missing final"):
+        final_minimum(data)
+    with pytest.raises(ValueError, match="Missing final"):
+        final_minimum("FINAL RESULTS\n" + data + "FINAL RESULTS\n")
+    with pytest.raises(ValueError, match="Invalid final"):
+        final_minimum("FINAL RESULTS\n" + data.replace("1.23E0", "NaN"))
+    assert final_minimum("FINAL RESULTS\n" + data)["gmax_atom_number"] == 9
+
+
+def test_named_minimum_rejects_high_gradient_despite_negative_energy(tmp_path):
+    from batter._internal.ops.equil_profile import MIN_RMS, PLAN, minimum_result
+
+    (tmp_path / PLAN).write_text(json.dumps({"version": 2, "minimization_rms_kcal_mol_angstrom": MIN_RMS}))
+    (tmp_path / "mini2.out").write_text(
+        "FINAL RESULTS\n NSTEP ENERGY RMS GMAX NAME NUMBER\n"
+        "100 -2.6767E+05 3.2508E+00 4.9265E+02 H2 96929\n"
+    )
+    with pytest.raises(ValueError, match="Final RMS gradient"):
+        minimum_result(tmp_path, "mini2", verify=False)
+    assert not (tmp_path / "mini2.complete.json").exists()

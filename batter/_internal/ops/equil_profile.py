@@ -6,6 +6,7 @@ import csv
 import hashlib
 import json
 import math
+import re
 import sys
 
 import numpy as np
@@ -17,6 +18,8 @@ from batter.utils.slurm_templates import atomic_write_text
 
 PLAN = "equilibration-profile.json"
 RUN_ID = "equilibration-profile.started"
+# az_mdrun uses 10 kJ/mol/nm for the RMS force component.
+MIN_RMS = 10 / 41.84
 WATER = {"WAT", "HOH", "SOL", "TIP3", "TIP3P", "TIP4P", "OPC", "SPC", "SPCE"}
 
 
@@ -125,6 +128,8 @@ def write_profile(ctx):
         raise ValueError(
             "Existing unversioned equilibration cannot be replaced by the az_mdrun profile."
         )
+    # Exact deck identity allows an already started, version-1 preparation to resume.
+    legacy = (work / RUN_ID).exists() and json.loads((work / PLAN).read_text())["version"] == 1
     topology = work / "full_merged.prmtop"
     coordinates = work / "full.inpcrd"
     parm = import_parmed().load_file(str(topology))
@@ -169,7 +174,8 @@ def write_profile(ctx):
             f"  cut={sim.cut},", "  iwrap=0,", "  ntxo=2,",
         ]
         if i == 0:
-            controls += ["  imin=1, maxcyc=2000, ncyc=500, ntpr=50, ntb=1,"]
+            minimizer = "maxcyc=2000" if legacy else f"maxcyc=5000, drms={MIN_RMS:.9f}"
+            controls.append(f"  imin=1, {minimizer}, ncyc=500, ntpr=50, ntb=1,")
         else:
             controls += [
                 f"  ntx={1 if i == 1 else 5}, irest={0 if i == 1 else 1},",
@@ -215,7 +221,7 @@ def write_profile(ctx):
         )
     plan = dict(
         profile=profile,
-        version=1,
+        version=1 if legacy else 2,
         atom_count=len(parm.atoms),
         membrane=membrane,
         stages=stages,
@@ -225,6 +231,8 @@ def write_profile(ctx):
         topology_sha256=_digest(topology),
         coordinates_sha256=_digest(coordinates),
     )
+    if not legacy:
+        plan["minimization_rms_kcal_mol_angstrom"] = MIN_RMS
     text = json.dumps(plan, sort_keys=True, indent=2) + "\n"
     previous = work / RUN_ID
     if (
@@ -301,6 +309,52 @@ def check_identity(work, profile):
         atomic_write_text(marker, digest + "\n")
 
 
+def final_minimum(mdout):
+    """Read the last Amber minimization summary, excluding intermediate printouts."""
+    _, marker, final = mdout.rpartition("FINAL RESULTS")
+    if not marker:
+        raise ValueError("Missing final Amber minimization summary.")
+    match = re.search(
+        r"^\s*NSTEP\s+ENERGY\s+RMS\s+GMAX\s+NAME\s+NUMBER\s*\n"
+        r"\s*(\d+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\d+)\s*$",
+        final, re.MULTILINE,
+    )
+    if match is None:
+        raise ValueError("Missing final Amber minimization summary.")
+    steps, potential, rms, gmax, name, index = match.groups()
+    energy, rms, gmax = (float(v.replace("D", "E")) for v in (potential, rms, gmax))
+    if not all(math.isfinite(v) for v in (energy, rms, gmax)) or min(rms, gmax) < 0:
+        raise ValueError("Invalid final energy or gradient in Amber minimization.")
+    return dict(steps=int(steps), energy_kcal_mol=energy, rms_kcal_mol_angstrom=rms,
+                gmax_kcal_mol_angstrom=gmax, gmax_atom=name, gmax_atom_number=int(index))
+
+
+def minimum_result(work, stem, *, verify):
+    plan = json.loads((work / PLAN).read_text())
+    if plan["version"] == 1:
+        return
+    path = work / f"{stem}.rst7"
+    mdout = work / f"{stem}.out"
+    result = final_minimum(mdout.read_text())
+    limit = plan["minimization_rms_kcal_mol_angstrom"]
+    # Amber prints the RMS in E format with four digits after the decimal point.
+    if result["rms_kcal_mol_angstrom"] > limit + 0.5 * 10 ** (math.floor(math.log10(limit)) - 4):
+        raise ValueError(f"Final RMS gradient {result['rms_kcal_mol_angstrom']:g} exceeds "
+                         f"{limit:g} kcal/mol/angstrom.")
+    rst = import_parmed().amber.Rst7.open(str(path))
+    if (rst.natom != plan["atom_count"] or rst.box is None or
+            not np.isfinite(rst.coordinates).all() or not np.isfinite(rst.box).all()):
+        raise ValueError("Invalid minimized periodic restart.")
+    result.update(topology_sha256=plan["topology_sha256"], restart_sha256=_digest(path),
+                  mdout_sha256=_digest(mdout), rms_limit_kcal_mol_angstrom=limit)
+    marker = work / f"{stem}.complete.json"
+    if verify:
+        if json.loads(marker.read_text()) != result:
+            raise ValueError("Minimization restart or Amber output changed since acceptance.")
+    else:
+        atomic_write_text(marker, json.dumps(result, sort_keys=True, indent=2) + "\n")
+
+
 def stage_result(work, index, *, verify):
     """Seal a complete Amber stage to the preceding restart; retries validate the chain."""
     plan = json.loads((work / PLAN).read_text())
@@ -344,6 +398,8 @@ def stage_result(work, index, *, verify):
 if __name__ == "__main__":
     if sys.argv[1] == "identity":
         check_identity(Path.cwd(), sys.argv[2])
+    elif sys.argv[1] in {"seal-min", "verify-min"}:
+        minimum_result(Path.cwd(), sys.argv[2], verify=sys.argv[1] == "verify-min")
     elif sys.argv[1] == "heads":
         write_head_restraints(Path.cwd(), int(sys.argv[2]))
         kernel = _installed_plumed_kernel()

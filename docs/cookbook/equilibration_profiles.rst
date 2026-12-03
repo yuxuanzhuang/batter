@@ -61,6 +61,13 @@ kcal/mol/Å². The minimizations reference the prepared coordinates and allow
 bonds to hydrogen to relax. The dynamics stages constrain these bonds
 with SHAKE (键长约束算法). All
 four dynamics stages read the same post-minimization coordinate file.
+New preparations require a final root-mean-square gradient (均方根梯度) of
+at most 10 kJ/mol/nm (0.239006 kcal/mol/Å) before heating. Each minimizer
+pass allows up to 5000 cycles. The runner records the measured energy,
+gradient, maximum gradient component and its atom in
+``mini2.complete.json``. A ring repair (环穿透修复) triggers another
+minimization and geometry check before heating.
+
 Amber's native Monte Carlo barostat (蒙特卡洛恒压器) can rescale the
 Cartesian reference coordinates during volume moves. This differs from
 the fixed laboratory-frame centers in az_mdrun. The profiles specify

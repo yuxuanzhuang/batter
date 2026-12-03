@@ -1358,6 +1358,11 @@ if [[ "$out" == profile-*.out ]]; then
     tag=${out#profile-}
     cp "expected-${tag%.out}.rst" "$rst"
 elif [[ "$out" == mini*.out ]]; then
+    cat >> "$out" <<'MINIMUM'
+ FINAL RESULTS
+ NSTEP ENERGY RMS GMAX NAME NUMBER
+ 250  2.00E+02  2.3900E-01   1.0000E+00  C 3
+MINIMUM
     cp full.inpcrd "$rst"
 fi
 exit "$fail_status"
