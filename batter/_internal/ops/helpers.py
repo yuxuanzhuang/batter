@@ -704,17 +704,33 @@ def merge_first_n_molecules_in_prmtop(prmtop_path: str, n: int, output_path: str
 
 def merge_first_n_and_lipid_fragments_in_prmtop(
     prmtop_path: str,
-    n: int,
-    lipid_mol: Iterable[str] | None,
+    n: int | None = None,
+    lipid_mol: Iterable[str] | None = None,
     output_path: str | None = None,
+    *,
+    solute_atom_count: int | None = None,
 ) -> str:
+    """Merge an explicit molecule count or the complete leading solute atom span."""
     prmtop_path_obj = Path(prmtop_path)
     if output_path is None:
         output_path = prmtop_path_obj.with_name(f"{prmtop_path_obj.stem}_merged.prmtop").as_posix()
 
     lines = prmtop_path_obj.read_text().splitlines()
     apm_values = _prmtop_int_section(lines, "ATOMS_PER_MOLECULE")
-    if n < 1:
+    if solute_atom_count is not None:
+        if n is not None:
+            raise ValueError("Specify either n or solute_atom_count.")
+        atom_end = 0
+        for count, molecule_size in enumerate(apm_values, start=1):
+            atom_end += molecule_size
+            if atom_end >= solute_atom_count:
+                n = count
+                break
+        if atom_end != solute_atom_count:
+            raise ValueError(
+                f"Solute atom count {solute_atom_count} is not a topology molecule boundary."
+            )
+    if n is None or n < 1:
         raise ValueError("n must be >= 1")
     if n > len(apm_values):
         raise ValueError(

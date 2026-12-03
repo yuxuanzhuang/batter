@@ -11,7 +11,7 @@ import sys
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, Iterator, Sequence, Tuple
+from typing import Any, Dict, Iterator, Sequence
 
 import numpy as np
 import pandas as pd
@@ -977,6 +977,20 @@ def _pdb_min_z(pdb_path: Path) -> float:
     if not np.isfinite(min_z):
         raise ValueError(f"No readable atom z coordinates found in {pdb_path}")
     return min_z
+
+
+def _membrane_box_lengths(dimensions: Sequence[float] | None, reference: Path) -> np.ndarray:
+    if dimensions is None:
+        raise ValueError(f"{reference} does not contain box dimensions.")
+    cell = np.asarray(dimensions, dtype=float)
+    if cell.shape != (6,) or not np.all(np.isfinite(cell)) or np.any(cell[:3] <= 0.0):
+        raise ValueError(f"{reference} contains invalid box dimensions.")
+    if not np.allclose(cell[3:], 90.0, rtol=0.0, atol=1e-3):
+        raise ValueError(
+            f"Membrane reconstruction requires an orthorhombic reference box; "
+            f"{reference} has cell angles {cell[3:].tolist()} degrees."
+        )
+    return cell[:3].copy()
 
 
 def _write_membrane_water_chunks_from_build(
@@ -2152,6 +2166,26 @@ def _ligand_charge_from_metadata(meta_path: Path) -> int | None:
         return None
 
 
+def _topology_net_charge(structure: pmd.Structure, label: str) -> int:
+    """Get the integer charge from the parameters used by Amber."""
+    charge = sum(atom.charge for atom in structure.atoms)
+    if not np.isfinite(charge) or abs(charge - round(charge)) > 5.0e-3:
+        raise ValueError(f"{label} topology has nonintegral net charge {charge:.8f}.")
+    return round(charge)
+
+
+def _ligand_box_charge(ligand: pmd.Structure, metadata: Path) -> int:
+    """Count one physical ligand even for two-copy DD charge legs."""
+    charge = _topology_net_charge(ligand, metadata.with_suffix(".prmtop").name)
+    recorded = _ligand_charge_from_metadata(metadata)
+    if recorded is not None and recorded != charge:
+        raise ValueError(
+            f"Ligand charge {recorded:+d} in {metadata} disagrees with "
+            f"the parameterized topology charge {charge:+d}."
+        )
+    return charge
+
+
 def _uno_dd_co_alchemical_ion_is_enabled(
     sim: Any,
     *,
@@ -2209,6 +2243,17 @@ def _effective_y_ligand_box_buffers(
             ligand_buffer,
         )
     return effective
+
+
+def _tleap_add_ion_commands(
+    unit: str, ion_def: Sequence[str | float], cations: int, anions: int,
+) -> list[str]:
+    # A zero count tells LEaP to neutralize the entire unit.
+    return [
+        f"addionsrand {unit} {species} {count}"
+        for species, count in zip(ion_def[:2], (cations, anions))
+        if count > 0
+    ]
 
 
 def _ensure_uno_dd_co_alchemical_ion_counts(
@@ -2584,24 +2629,24 @@ def _ligand_topology_with_tleap_coordinates(
 ) -> pmd.Structure:
     """Copy an authoritative ligand topology onto TLeap-positioned coordinates.
 
-    TLeap is used only to place one or more copies of the ligand in the solvent
-    box.  The ligand parameters must continue to come from the parameterizer's
+    TLeap positions one or more ligand copies in the built system. The ligand
+    parameters come from the parameterizer's
     ``<mol>.prmtop``.  Exact atom names, elements, and residue-local connectivity
     are checked before coordinates are grafted so an atom-order mismatch cannot
     silently pair coordinates with the wrong parameters.
     """
     if expected_copies < 1:
         raise ValueError(
-            f"[create_box_y] expected_copies must be positive, got {expected_copies}."
+            f"[create_box] expected_copies must be positive, got {expected_copies}."
         )
     if len(authoritative.residues) != 1:
         raise ValueError(
-            "[create_box_y] authoritative ligand topology must contain exactly "
+            "[create_box] authoritative ligand topology must contain exactly "
             f"one residue; found {len(authoritative.residues)}."
         )
     if len(coordinate_carrier.residues) != expected_copies:
         raise ValueError(
-            f"[create_box_y] expected {expected_copies} ligand residue(s) in the "
+            f"[create_box] expected {expected_copies} ligand residue(s) in the "
             "TLeap coordinate carrier; found "
             f"{len(coordinate_carrier.residues)}."
         )
@@ -2619,14 +2664,14 @@ def _ligand_topology_with_tleap_coordinates(
         carrier_name = str(carrier_residue.name).strip()
         if carrier_name != residue_name:
             raise ValueError(
-                f"[create_box_y] TLeap ligand copy {copy_index} has residue name "
+                f"[create_box] TLeap ligand copy {copy_index} has residue name "
                 f"{carrier_name!r}; expected {residue_name!r}."
             )
 
         carrier_atoms = list(carrier_residue.atoms)
         if len(carrier_atoms) != len(reference_atoms):
             raise ValueError(
-                f"[create_box_y] TLeap ligand copy {copy_index} has "
+                f"[create_box] TLeap ligand copy {copy_index} has "
                 f"{len(carrier_atoms)} atoms; authoritative topology has "
                 f"{len(reference_atoms)}."
             )
@@ -2641,7 +2686,7 @@ def _ligand_topology_with_tleap_coordinates(
                 if reference != carrier
             )
             raise ValueError(
-                f"[create_box_y] TLeap ligand copy {copy_index} atom names/order "
+                f"[create_box] TLeap ligand copy {copy_index} atom names/order "
                 f"differ at atom {mismatch}: authoritative "
                 f"{reference_names[mismatch - 1]!r}, carrier "
                 f"{carrier_names[mismatch - 1]!r}."
@@ -2657,7 +2702,7 @@ def _ligand_topology_with_tleap_coordinates(
                 if reference != carrier
             )
             raise ValueError(
-                f"[create_box_y] TLeap ligand copy {copy_index} elements differ "
+                f"[create_box] TLeap ligand copy {copy_index} elements differ "
                 f"at atom {mismatch} ({reference_names[mismatch - 1]!r}): "
                 f"authoritative {reference_elements[mismatch - 1]!r}, carrier "
                 f"{carrier_elements[mismatch - 1]!r}."
@@ -2671,24 +2716,24 @@ def _ligand_topology_with_tleap_coordinates(
             missing = sorted(reference_connectivity - carrier_connectivity)
             extra = sorted(carrier_connectivity - reference_connectivity)
             raise ValueError(
-                f"[create_box_y] TLeap ligand copy {copy_index} connectivity "
+                f"[create_box] TLeap ligand copy {copy_index} connectivity "
                 f"differs from the authoritative topology (missing={missing[:5]}, "
                 f"extra={extra[:5]}; atom indices are zero-based)."
             )
 
     coordinates = coordinate_carrier.coordinates
     if coordinates is None:
-        raise ValueError("[create_box_y] TLeap ligand coordinate carrier has no coordinates.")
+        raise ValueError("[create_box] TLeap ligand coordinate carrier has no coordinates.")
     coordinates = np.asarray(coordinates, dtype=float)
     expected_atom_count = len(reference_atoms) * expected_copies
     if coordinates.shape != (expected_atom_count, 3):
         raise ValueError(
-            "[create_box_y] TLeap ligand coordinate array has shape "
+            "[create_box] TLeap ligand coordinate array has shape "
             f"{coordinates.shape}; expected ({expected_atom_count}, 3)."
         )
     if not np.all(np.isfinite(coordinates)):
         raise ValueError(
-            "[create_box_y] TLeap ligand coordinate carrier contains non-finite values."
+            "[create_box] TLeap ligand coordinate carrier contains non-finite values."
         )
 
     ligand_parts = []
@@ -2938,11 +2983,7 @@ def create_box(ctx: BuildContext) -> None:
                 "the equilibrated coordinate frame."
             )
         reference_universe = mda.Universe(str(reference_pdb))
-        if reference_universe.dimensions is None:
-            raise ValueError(f"{reference_pdb} does not contain box dimensions.")
-        reference_dimensions = np.asarray(reference_universe.dimensions[:3], dtype=float)
-        if reference_dimensions.shape != (3,) or not np.all(np.isfinite(reference_dimensions)):
-            raise ValueError(f"{reference_pdb} contains invalid box dimensions.")
+        reference_dimensions = _membrane_box_lengths(reference_universe.dimensions, reference_pdb)
         membrane_dimensions = reference_dimensions.copy()
         if comp in {"e", "v", "o", "z", "d"}:
             if sdr_abs_z is None:
@@ -2981,7 +3022,8 @@ def create_box(ctx: BuildContext) -> None:
     # ---- copy FF artifacts (resolve ff/ relative to window_dir: ../../param) ----
     for ext in ("frcmod", "lib", "prmtop", "inpcrd", "mol2", "sdf", "json"):
         src = param_dir / f"{ctx.residue_name}.{ext}"
-        shutil.copy2(src, window_dir / src.name)
+        if ext != "json" or src.exists():
+            shutil.copy2(src, window_dir / src.name)
 
     for ext in ("prmtop", "mol2", "sdf", "inpcrd"):
         src = param_dir / f"{ctx.residue_name}.{ext}"
@@ -3178,17 +3220,7 @@ def create_box(ctx: BuildContext) -> None:
                     "the LEaP-solvated box back to the reference x/y frame."
                 )
             reference_universe = mda.Universe(str(reference_pdb))
-            if reference_universe.dimensions is None:
-                raise ValueError(f"{reference_pdb} does not contain box dimensions.")
-            reference_dimensions_q = np.asarray(
-                reference_universe.dimensions[:3],
-                dtype=float,
-            )
-            if (
-                reference_dimensions_q.shape != (3,)
-                or not np.all(np.isfinite(reference_dimensions_q))
-            ):
-                raise ValueError(f"{reference_pdb} contains invalid box dimensions.")
+            reference_dimensions_q = _membrane_box_lengths(reference_universe.dimensions, reference_pdb)
             u.dimensions[0] = reference_dimensions_q[0]
             u.dimensions[1] = reference_dimensions_q[1]
             u.dimensions[2] = float(u.dimensions[2]) - 3.0
@@ -3475,32 +3507,22 @@ def create_box(ctx: BuildContext) -> None:
         )
         _repair_lipid_hydrogens_after_tleap_lipids(window_dir)
 
-    # charge accounting
-    def _sum_unit_charge_from_log(logfile: Path) -> Tuple[int, int]:
-        neu_cat = neu_ani = 0
-        if not logfile.exists():
-            return 0, 0
-        for line in logfile.read_text().splitlines():
-            if "The unperturbed charge of the unit" in line:
-                q = float(line.split()[6].strip("'\",.:;#()]["))
-                if q < 0:
-                    neu_cat += round(float(re.sub(r"[+-]", "", str(q))))
-                elif q > 0:
-                    neu_ani += round(float(re.sub(r"[+-]", "", str(q))))
-        return neu_cat, neu_ani
-
-    neu_cat, neu_ani = _sum_unit_charge_from_log(window_dir / "tleap_prot.log")
-    if (window_dir / "tleap_others.log").exists():
-        nc2, na2 = _sum_unit_charge_from_log(window_dir / "tleap_others.log")
-        neu_cat += nc2
-        neu_ani += na2
-    lig_charge = _ligand_charge_from_metadata(param_dir / f"{ctx.residue_name}.json")
-    lig_cat = max(0, -lig_charge)
-    lig_ani = max(0, lig_charge)
-
-    charge_neut = neu_cat - neu_ani + lig_cat - lig_ani
-    neu_cat = max(0, charge_neut)
-    neu_ani = max(0, -charge_neut)
+    # Count the physical ligand once, including in the two-copy DD charge leg.
+    authoritative_ligand = pmd.load_file(str(window_dir / f"{mol}.prmtop"))
+    lig_charge = _ligand_box_charge(authoritative_ligand, param_dir / f"{mol}.json")
+    prot_p = pmd.load_file(
+        str(window_dir / "solvate_prot.prmtop"), str(window_dir / "solvate_prot.inpcrd")
+    )
+    solute_charge = _topology_net_charge(prot_p, "protein") + lig_charge
+    others_p = None
+    if other_lines_exist:
+        others_p = pmd.load_file(
+            str(window_dir / "solvate_others.prmtop"),
+            str(window_dir / "solvate_others.inpcrd"),
+        )
+        solute_charge += _topology_net_charge(others_p, "retained solutes and ions")
+    neu_cat = max(0, -solute_charge)
+    neu_ani = max(0, solute_charge)
 
     box_volume = system_dimensions[0] * system_dimensions[1] * system_dimensions[2]
     num_ions = round(ion_def[2] * 6.02e23 * box_volume * 1e-27)
@@ -3570,14 +3592,9 @@ def create_box(ctx: BuildContext) -> None:
             else:
                 f.write("source leaprc.water.fb3\n\n")
             f.write("outside_wat = loadpdb solvate_pre_outside_wat.pdb\n\n")
-            if neut == "no":
-                f.write(f"addionsrand outside_wat {ion_def[0]} {num_cat}\n")
-                f.write(f"addionsrand outside_wat {ion_def[1]} {num_ani}\n")
-            elif neut == "yes":
-                if neu_cat:
-                    f.write(f"addionsrand outside_wat {ion_def[0]} {neu_cat}\n")
-                if neu_ani:
-                    f.write(f"addionsrand outside_wat {ion_def[1]} {neu_ani}\n")
+            counts = (num_cat, num_ani) if neut == "no" else (neu_cat, neu_ani)
+            for command in _tleap_add_ion_commands("outside_wat", ion_def, *counts):
+                f.write(command + "\n")
             f.write(
                 f"set outside_wat box {{{system_dimensions[0]:.6f} {system_dimensions[1]:.6f} {system_dimensions[2]:.6f}}}\n"
             )
@@ -3615,44 +3632,31 @@ def create_box(ctx: BuildContext) -> None:
     dum_p = pmd.load_file(
         str(window_dir / "solvate_dum.prmtop"), str(window_dir / "solvate_dum.inpcrd")
     )
-    prot_p = pmd.load_file(
-        str(window_dir / "solvate_prot.prmtop"), str(window_dir / "solvate_prot.inpcrd")
-    )
-    ligand_p_1 = pmd.load_file(str(window_dir / f"{mol}.prmtop"))
-    ligand_p_1.residues[0].name = mol
-    ligand_p_1.save(str(window_dir / f"{mol}.prmtop"), overwrite=True)
-    ligand_p_1 = pmd.load_file(str(window_dir / f"{mol}.prmtop"))
-
-    lig_inp = pmd.load_file(str(window_dir / "solvate_ligands.inpcrd")).coordinates
     if dec_method == "dd" and comp == "e":
-        ligands_p = ligand_p_1 + ligand_p_1
-        ligands_p.coordinates = lig_inp
+        expected_copies = 2
     elif dec_method == "dd" or comp in {"q", "l"}:
-        ligands_p = ligand_p_1
-        ligands_p.coordinates = lig_inp
-    elif comp in ["z", "o", "s", "v"] and dec_method == "sdr":
-        ligands_p = ligand_p_1 + ligand_p_1
-        ligands_p.coordinates = lig_inp
-    elif comp == "d" and dec_method == "sdr":
-        ligands_p = ligand_p_1 + ligand_p_1 + ligand_p_1
-        ligands_p.coordinates = lig_inp
-    elif comp in ["e"] and dec_method == "sdr":
-        ligands_p = ligand_p_1 + ligand_p_1 + ligand_p_1 + ligand_p_1
-        ligands_p.coordinates = lig_inp
+        expected_copies = 1
+    elif dec_method == "sdr" and comp in {"z", "o", "s", "v", "d", "e"}:
+        expected_copies = {"d": 3, "e": 4}.get(comp, 2)
     else:
         raise ValueError(
             f"Unsupported comp={comp} with dec={dec_method} for custom ligand params."
         )
+    ligands_p = _ligand_topology_with_tleap_coordinates(
+        authoritative_ligand,
+        pmd.load_file(
+            str(window_dir / "solvate_ligands.prmtop"),
+            str(window_dir / "solvate_ligands.inpcrd"),
+        ),
+        expected_copies=expected_copies,
+        residue_name=mol,
+    )
 
     combined = dum_p + prot_p + ligands_p
     vac = dum_p + prot_p + ligands_p
     other_parts = []
 
-    if (window_dir / "solvate_others.prmtop").exists():
-        others_p = pmd.load_file(
-            str(window_dir / "solvate_others.prmtop"),
-            str(window_dir / "solvate_others.inpcrd"),
-        )
+    if others_p is not None:
         combined += others_p
         other_parts.append(others_p)
     if use_membrane_reference_box:
@@ -3790,15 +3794,14 @@ def create_box(ctx: BuildContext) -> None:
     u_vac.atoms.write(str(window_dir / "vac_orig.pdb"))
 
     full_prmtop = run_parmed_hmr_if_enabled(sim.hmr, amber_dir, window_dir)
-    # merge DUM + DUM + PROT plus all ligand copies before applying AMBER masks.
-    merge_molecule_count = 7 if comp == "d" and dec_method == "sdr" else 6
+    # Amber scales each molecule as a unit. The number of receptor fragments
+    # varies with the input structure, and the number of ligand copies varies by leg.
     merge_first_n_and_lipid_fragments_in_prmtop(
         full_prmtop,
-        merge_molecule_count,
-        lipid_mol,
-        str(window_dir / "full_merged.prmtop"),
+        lipid_mol=lipid_mol,
+        output_path=str(window_dir / "full_merged.prmtop"),
+        solute_atom_count=len(dum_p.atoms) + len(prot_p.atoms) + len(ligands_p.atoms),
     )
-    return
 
 
 @register_create_box("x")
@@ -4108,28 +4111,8 @@ def create_box_y(ctx: BuildContext) -> None:
         water_box = f"{water_model}BOX"
         water_leaprc = f"leaprc.water.{water_model.lower()}"
 
-    # --- read ligand net charge from tleap log (unperturbed unit charge line) ---
-    def _unit_charge_from_log(logfile: Path) -> int:
-        if not logfile.exists():
-            return 0
-        q = 0.0
-        for ln in logfile.read_text().splitlines():
-            if "The unperturbed charge of the unit" in ln:
-                try:
-                    q = float(ln.split()[6].strip("'\",.:;#()[]"))
-                except Exception:
-                    pass
-        return int(round(q))
-
-    lig_charge = _ligand_charge_from_metadata(param_dir / f"{ctx.residue_name}.json")
-    if lig_charge is None:
-        lig_charge = _unit_charge_from_log(window_dir / "tleap_ligands.log")
-        logger.warning(
-            "[create_box:y] Ligand charge metadata was unavailable for {}; "
-            "using the TLeap unit charge ({:+d}).",
-            mol,
-            lig_charge,
-        )
+    authoritative_ligand = pmd.load_file(str(window_dir / f"{mol}.prmtop"))
+    lig_charge = _ligand_box_charge(authoritative_ligand, param_dir / f"{mol}.json")
     buffer_x, buffer_y, buffer_z = _effective_y_ligand_box_buffers(
         buffer_x,
         buffer_y,
@@ -4175,17 +4158,7 @@ def create_box_y(ctx: BuildContext) -> None:
         "",
         "# ions",
     ]
-    if neut == "no":
-        if add_cat > 0 or add_ani > 0:
-            tleap_solv_lines += [
-                f"addionsrand model {ion_def[0]} {add_cat}",
-                f"addionsrand model {ion_def[1]} {add_ani}",
-            ]
-    else:
-        if add_cat:
-            tleap_solv_lines.append(f"addionsrand model {ion_def[0]} {add_cat}")
-        if add_ani:
-            tleap_solv_lines.append(f"addionsrand model {ion_def[1]} {add_ani}")
+    tleap_solv_lines.extend(_tleap_add_ion_commands("model", ion_def, add_cat, add_ani))
 
     tleap_solv_lines += [
         "desc model",
@@ -4279,7 +4252,7 @@ def create_box_y(ctx: BuildContext) -> None:
     )
     expected_ligand_copies = 2 if comp == "f" else 1
     ligand_p = _ligand_topology_with_tleap_coordinates(
-        pmd.load_file(str(window_dir / f"{mol}.prmtop")),
+        authoritative_ligand,
         ligand_coordinate_carrier,
         expected_copies=expected_ligand_copies,
         residue_name=mol,

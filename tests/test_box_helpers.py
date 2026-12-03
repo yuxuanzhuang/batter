@@ -533,6 +533,40 @@ def test_ligand_topology_rejects_incompatible_coordinate_carrier(
         )
 
 
+def test_membrane_box_reconstruction_requires_an_orthorhombic_reference() -> None:
+    path = Path("equil-reference.pdb")
+    np.testing.assert_allclose(
+        box._membrane_box_lengths([25, 26, 27, 90, 90, 90], path), [25, 26, 27],
+    )
+    with pytest.raises(ValueError, match="orthorhombic reference box"):
+        box._membrane_box_lengths([25, 26, 27, 90, 90, 60], path)
+    with pytest.raises(ValueError, match="invalid box dimensions"):
+        box._membrane_box_lengths([0, 26, 27, 90, 90, 90], path)
+
+
+def test_merge_uses_complete_solute_without_absorbing_first_lipid(tmp_path: Path) -> None:
+    # Molecule sizes from the actual two-chain G1I UNO-DD bound-leg build.
+    sizes = [1, 1, 3283, 1351, 31, 134, 134, 3]
+    src, output = tmp_path / "full.prmtop", tmp_path / "merged.prmtop"
+    _write_minimal_prmtop(
+        src,
+        atoms_per_molecule=sizes,
+        residue_labels=["DUM", "DUM", "ALA", "ALA", "g1i", "POP", "POP", "WAT"],
+        residue_pointers=[1, *np.cumsum(sizes[:-1]) + 1],
+        solvent_pointers=[7, 8, 8],
+    )
+    solute_atoms = sum(sizes[:5])
+    merge_first_n_and_lipid_fragments_in_prmtop(
+        str(src), output_path=str(output), solute_atom_count=solute_atoms,
+    )
+    assert _read_prmtop_int_flag(output, "ATOMS_PER_MOLECULE") == [4667, 134, 134, 3]
+    assert _read_prmtop_int_flag(output, "SOLVENT_POINTERS") == [7, 4, 4]
+    with pytest.raises(ValueError, match="not a topology molecule boundary"):
+        merge_first_n_and_lipid_fragments_in_prmtop(
+            str(src), output_path=str(output), solute_atom_count=solute_atoms + 1,
+        )
+
+
 def test_merge_first_n_and_lipid_fragments_groups_split_popc(tmp_path: Path) -> None:
     src = tmp_path / "full.prmtop"
     out = tmp_path / "full_merged.prmtop"
@@ -862,6 +896,30 @@ def test_ligand_charge_from_metadata_rounds_and_handles_missing(tmp_path: Path) 
 
     assert box._ligand_charge_from_metadata(meta) == -2
     assert box._ligand_charge_from_metadata(tmp_path / "missing.json") is None
+
+
+def test_ions_with_zero_requested_count_are_omitted_from_tleap() -> None:
+    ions = ["Na+", "Cl-", 0.15]
+    assert box._tleap_add_ion_commands("outside_wat", ions, 8, 0) == [
+        "addionsrand outside_wat Na+ 8",
+    ]
+    assert box._tleap_add_ion_commands("model", ions, 0, 0) == []
+
+
+def test_box_uses_parameterized_ligand_charge_with_or_without_metadata(tmp_path: Path) -> None:
+    ligand_dir = Path(__file__).parent / "data/equil_finished/executions/rep1/simulations/G1I/params"
+    ligand = pmd.load_file(str(ligand_dir / "g1i.prmtop"))
+    metadata = tmp_path / "g1i.json"
+    assert box._ligand_box_charge(ligand, metadata) == 1
+    assert box._ligand_box_charge(ligand, ligand_dir / "g1i.json") == 1
+
+    metadata.write_text(json.dumps({"ligand_charge": -1}))
+    with pytest.raises(ValueError, match="disagrees with the parameterized topology"):
+        box._ligand_box_charge(ligand, metadata)
+
+    ligand.atoms[0].charge += 0.25
+    with pytest.raises(ValueError, match="nonintegral net charge"):
+        box._ligand_box_charge(ligand, metadata)
 
 
 @pytest.mark.parametrize(
