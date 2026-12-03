@@ -1,0 +1,40 @@
+Bootstrap: docker
+From: ubuntu@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
+
+%files
+    runtime.tar.gz /tmp/batter-runtime.tar.gz
+
+%post
+    set -eu
+    mkdir -p /opt/batter
+    tar -xzf /tmp/batter-runtime.tar.gz -C /opt/batter
+    rm /tmp/batter-runtime.tar.gz
+    ln -snf python /opt/batter/bin/amber.python
+    if [ -L /opt/batter/bin/amber.conda ] && [ ! -e /opt/batter/bin/amber.conda ]; then
+        rm /opt/batter/bin/amber.conda
+    fi
+
+%environment
+    export PATH="/opt/batter/bin:$PATH"
+    export CONDA_PREFIX=/opt/batter
+    export AMBERHOME=/opt/batter
+    export PLUMED_KERNEL=/opt/batter/lib/libplumedKernel.so
+    export PYTHONNOUSERSITE=1
+    export MPLBACKEND=Agg
+
+%runscript
+    exec /opt/batter/bin/batter "$@"
+
+%labels
+    org.opencontainers.image.title BATTER
+    org.opencontainers.image.revision {{ revision }}
+
+%test
+    set -eu
+    batter --help >/dev/null
+    batter prepare-receptor --help >/dev/null
+    python -m pip check
+    python -c 'from importlib.resources import files; import parmed, rocklinc, alchemlyb, propka; assert files("batter").joinpath("data/charmmlipid2amber.csv").is_file()'
+    test -x /opt/batter/bin/sander
+    test -r "$PLUMED_KERNEL"
+    for program in tleap packmol packmol-memgen; do command -v "$program" >/dev/null; done
