@@ -928,15 +928,23 @@ class SimulationConfig(BaseModel):
 
         # membrane simulation if lipids defined
         self.membrane_simulation = len(self.lipid_mol) > 0
-        if self.membrane_simulation:
-            self._check_membrane_compatibility()
-        else:
+        self.validate_rocklin_environment()
+        if not self.membrane_simulation:
             self._check_water_compatibility()
 
         return self
 
-    def _check_membrane_compatibility(self) -> None:
-        pass
+    def validate_rocklin_environment(self) -> None:
+        """Reject aqueous Rocklin analysis for a cycle with a membrane leg."""
+        if self.rocklin_correction == "yes" and self.lipid_mol and (
+            set(self.components) - {"y", "m", "f", "w"}
+        ):
+            raise ValueError(
+                "Rocklin correction is unsupported for a membrane binding system. "
+                "The correction assumes a bulk aqueous dielectric. "
+                "For charged membrane DD with a co-alchemical ion use protocol "
+                "'uno_dd' with rocklin_correction: no."
+            )
 
     def _check_water_compatibility(self) -> None:
         # make sure buffer_x/y/z is > 10.0 Å

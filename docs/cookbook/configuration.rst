@@ -303,6 +303,27 @@ separate run ID (运行标识). Analysis checks the Amber controls recorded by
 each solvent window and rejects mixtures of free and position-restrained
 production samples. Outputs without readable controls are marked unverified.
 
+Charge correction for DD
+------------------------
+
+For a charged ligand, choose the electrostatic treatment before building the
+systems. With ``protocol: uno_dd`` and ``fe_sim.rocklin_correction: no``,
+BATTER selects a bulk counterion (体相反离子) of opposite charge in each
+leg. The ligand and counterion lose their interactions together. Inspect
+``co_alchemical_ion.json`` in the bound (``z``) and solvent (``y``)
+directories for the ion identity, periodic distance and selected charge.
+Traditional ``protocol: dd`` uses separate charge and Lennard–Jones legs.
+Setting ``rocklin_correction: no`` in that protocol leaves the charge
+change uncompensated.
+
+For soluble binding systems, ``fe_sim.rocklin_correction: yes`` selects
+the Rocklin finite-size correction (有限尺寸校正). The contribution to
+binding is the bound charging correction minus the solvent charging
+correction. Each leg needs its own box, charges, water count and
+Poisson–Boltzmann calculation (泊松–玻尔兹曼计算). Membrane binding
+systems reject this option because the implementation assumes a bulk
+aqueous dielectric (体相水介电常数).
+
 ABFE bulk-ligand restraint
 --------------------------
 

@@ -709,6 +709,21 @@ def test_sim_config_asfe_requires_y_steps(tmp_path: Path) -> None:
         SimulationConfig.from_sections(create, fe_args, protocol="asfe")
 
 
+@pytest.mark.parametrize("protocol,legs", [("dd", "evfw"), ("uno_dd", "zy")])
+def test_membrane_rocklin_gated_before_preparation(tmp_path, protocol, legs):
+    create = _minimal_create(tmp_path)
+    fe = FESimArgs(lambdas=[0.0, 1.0], n_steps=dict.fromkeys(legs, 100),
+                   rocklin_correction="yes")
+    create.lipid_mol = ["POPC"]
+    with pytest.raises(ValueError, match="Rocklin correction is unsupported for a membrane"):
+        SimulationConfig.from_sections(create, fe, protocol=protocol)
+    create.lipid_mol = []
+    cfg = SimulationConfig.from_sections(create, fe, protocol=protocol)
+    # Lipids identified during preparation can also appear as a resolved override.
+    with pytest.raises(ValueError, match="membrane"):
+        cfg.model_copy(update={"lipid_mol": ["PC", "OL"]}).validate_rocklin_environment()
+
+
 @pytest.mark.parametrize("options, expected", [
     ({}, "none"),
     ({"dd_solvent_restraint": "legacy_all_atoms"}, "legacy_all_atoms"),

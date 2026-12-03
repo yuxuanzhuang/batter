@@ -168,9 +168,10 @@ for the system being modeled.
      z_n_steps: 500000
      analysis_start_step: 100000
 
-The reduced restraint correction is not an electrostatic finite-size correction.
-For charged ligands, decide separately whether your protocol needs a Rocklin-style
-or related charged-system correction and configure the FE analysis accordingly.
+The reduced restraint correction (约束校正) accounts for the external degrees
+of freedom restrained in binding. For charged ligands, select the charge
+treatment appropriate to the binding protocol and solvent environment
+before preparation, as described in :doc:`configuration`.
 
 Troubleshooting
 ---------------

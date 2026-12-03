@@ -1707,6 +1707,9 @@ def _run_from_yaml_impl(
             update={k: v for k, v in upd.items() if v is not None}
         )
 
+    # system_prep may have detected lipids absent from the initial configuration.
+    sim_cfg_updated.validate_rocklin_environment()
+
     from batter.config.io import write_yaml_config
 
     write_yaml_config(sim_cfg_updated, config_dir / "sim.resolved.yaml")
