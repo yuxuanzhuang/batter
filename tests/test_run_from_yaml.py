@@ -723,3 +723,20 @@ def test_sdr_ion_guard_resume_recovers_existing_settings(tmp_path):
     config.parent.mkdir(parents=True)
     config.write_text("ion_guard: false\n")
     assert stored_ion_guard(tmp_path) == "no"
+
+
+@pytest.mark.parametrize("window_path", ["simulations/G1I/fe/z/z00", "simulations/transformations/A~B/fe/x/x01"])
+def test_sdr_receptor_com_resume_checks_saved_and_prepared_forces(tmp_path, window_path):
+    from batter.orchestrate.run_support import stored_receptor_com_force
+
+    window = tmp_path / window_path
+    window.mkdir(parents=True)
+    (window / "mdin-template").write_text("production\n&cntrl\n nmropt=0, infe=0,\n/\n")
+    assert stored_receptor_com_force(tmp_path) == 0.0
+    path = tmp_path / "artifacts/config/sim.resolved.yaml"
+    path.parent.mkdir(parents=True)
+    path.write_text("rec_com_force: 10.0\n")
+    with pytest.raises(ValueError, match="forces disagree"):
+        stored_receptor_com_force(tmp_path)
+    path.write_text("rec_com_force: 10.0\nproduction_rec_com_force: 0.0\n")
+    assert stored_receptor_com_force(tmp_path) == 0.0

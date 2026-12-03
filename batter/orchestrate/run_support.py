@@ -79,17 +79,46 @@ def dd_solvent_payload(payload: dict, mode: str) -> dict:
     return {**payload, "config": {**config, "fe_sim": fe_sim}}
 
 
+def _binding_components(run_dir: Path, pattern: str):
+    simulations = run_dir / "simulations"
+    for root in (simulations, simulations / "transformations"):
+        yield from root.glob(f"*/fe/{pattern}")
+
+
 def stored_receptor_com_force(run_dir: Path) -> float | None:
+    from batter.utils.receptor_com import common_receptor_com, window_receptor_com
+
     path = run_dir / "artifacts" / "config" / "sim.resolved.yaml"
-    if not path.exists():
-        return None
-    data = yaml.safe_load(path.read_text())
-    if not isinstance(data, dict):
-        raise ValueError(f"Unreadable resolved simulation configuration in {path}")
-    strength = data.get("production_rec_com_force")
-    if strength is None:
-        strength = data.get("rec_com_force")
-    return None if strength is None else float(strength)
+    strengths = {}
+    if path.is_file():
+        data = yaml.safe_load(path.read_text())
+        if not isinstance(data, dict):
+            raise ValueError(f"Unreadable resolved simulation configuration in {path}")
+        strength = data.get("production_rec_com_force")
+        if strength is None:
+            strength = data.get("rec_com_force")
+        if strength is not None:
+            strengths[float(strength)] = path
+    unknown = []
+    for component_dir in _binding_components(run_dir, "[evzox]"):
+        comp = component_dir.name
+        observations = []
+        for window in component_dir.glob(f"{comp}[0-9]*"):
+            if not (window.is_dir() and window.name[1:].isdigit()):
+                continue
+            observed = window_receptor_com(window)
+            observations.append((window, observed))
+            if observed is None and any(window.glob("md*-*.out")):
+                unknown.append(window)
+        result = common_receptor_com(observations)["restraint"]
+        if result is not None:
+            strengths[result["force"]] = component_dir
+    if len(strengths) > 1:
+        raise ValueError(f"Recorded and sampled receptor COM forces disagree in {run_dir}: {strengths}.")
+    if unknown and not strengths:
+        raise ValueError(f"Cannot recover the sampled receptor COM force in {unknown[0]}. "
+                         "Restore the sampled controls before resuming this execution.")
+    return next(iter(strengths), None)
 
 
 def stored_ion_guard(run_dir: Path) -> str | None:
@@ -103,8 +132,8 @@ def stored_ion_guard(run_dir: Path) -> str | None:
             return coerce_yes_no(data["ion_guard"])
     # Older or portable runs may retain only the sampled restraint files.
     observed = set()
-    for comp in ("z", "x"):
-        for rest in (run_dir / "simulations").glob(f"*/fe/{comp}/{comp}[0-9]*/disang.rest"):
+    for component_dir in _binding_components(run_dir, "[xz]"):
+        for rest in component_dir.glob(f"{component_dir.name}[0-9]*/disang.rest"):
             observed.add("yes" if "#ion_guard" in rest.read_text().lower() else "no")
     if len(observed) > 1:
         raise ValueError(f"Existing {run_dir} contains discordant SDR ion guard settings.")
