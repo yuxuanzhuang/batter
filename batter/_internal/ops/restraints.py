@@ -1294,7 +1294,7 @@ def _first_ligand_atom_indices(
 
 
 def _append_BULK_LIGAND_restraint(ctx: BuildContext, disang: Path) -> int:
-    """Append the z-only flat-bottom restraint between site and bulk ligand atoms."""
+    """Restrain the 3D distance from DUM2 to the first bulk ligand atom in SDR z."""
     comp = str(getattr(ctx, "comp", "")).lower()
     if comp != "z":
         return 0
@@ -1328,14 +1328,17 @@ def _append_BULK_LIGAND_restraint(ctx: BuildContext, disang: Path) -> int:
         )
         return 0
 
-    site_idx, bulk_idx = atom_indices[:2]
+    bulk_idx = atom_indices[1]
     existing = disang.read_text() if disang.exists() else ""
     with disang.open("a") as handle:
         if existing and not existing.endswith("\n"):
             handle.write("\n")
         if existing.strip():
             handle.write("\n")
-        handle.write("# Bulk ligand z flat-bottom restraint\n")
+        handle.write(
+            f"# SDR bulk ligand 3D harmonic tether to DUM2 with "
+            f"unrestrained radius {BULK_LIGAND_RESTRAINT_HALF_WIDTH:.1f} angstrom\n"
+        )
         handle.write("&rst\n")
         handle.write("  iat=-1,-1,\n")
         handle.write(
@@ -1353,7 +1356,7 @@ def _append_BULK_LIGAND_restraint(ctx: BuildContext, disang: Path) -> int:
         handle.write(f"&end #{BULK_LIGAND_RESTRAINT_TAG}\n")
 
     logger.debug(
-        f"[restraints:{comp}] bulk ligand z restraint wrote site atom "
+        f"[restraints:{comp}] bulk ligand distance restraint wrote DUM atom "
         f"2 to bulk atom {bulk_idx}"
     )
     return 1
