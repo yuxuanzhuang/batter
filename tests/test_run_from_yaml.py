@@ -704,3 +704,22 @@ def test_overwriting_root_staging_preserves_physical_run_pins(tmp_path, builder_
         "dd_solvent_restraint", "preparation-identity.json", "run_meta.json"
     }
     assert not (tmp_path / "artifacts/old-generated.prmtop").exists()
+
+
+def test_sdr_ion_guard_resume_recovers_existing_settings(tmp_path):
+    from batter.orchestrate.run_support import stored_ion_guard
+
+    assert stored_ion_guard(tmp_path) is None
+    window = tmp_path / "simulations/G1I/fe/z/z00"
+    window.mkdir(parents=True)
+    (window / "disang.rest").write_text("&rst iat=1,2 / #Ion_Guard\n")
+    assert stored_ion_guard(tmp_path) == "yes"
+    window2 = window.parent / "z01"
+    window2.mkdir()
+    (window2 / "disang.rest").write_text("&rst iat=3,4 / #Lig_TR\n")
+    with pytest.raises(ValueError, match="discordant"):
+        stored_ion_guard(tmp_path)
+    config = tmp_path / "artifacts/config/sim.resolved.yaml"
+    config.parent.mkdir(parents=True)
+    config.write_text("ion_guard: false\n")
+    assert stored_ion_guard(tmp_path) == "no"

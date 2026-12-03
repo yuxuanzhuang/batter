@@ -72,6 +72,7 @@ from batter.orchestrate.run_support import (
     hash_run_payload,
     pin_dd_solvent_mode,
     stored_dd_solvent_mode,
+    stored_ion_guard,
     ligand_names_path as _ligand_names_path,
     load_stored_ligand_names as _load_stored_ligand_names,
     payload_path as _payload_path,
@@ -1433,6 +1434,16 @@ def _run_from_yaml_impl(
                 comparable_sig = hash_run_payload(dd_solvent_payload(stored_payload, prior))
             elif prior and stored_sig == raw_signature:
                 comparable_sig = config_signature
+        uses_ion_guard = bool({"x", "z"}.intersection(getattr(sim_cfg, "components", ()) or ()))
+        if uses_ion_guard:
+            prior_guard = stored_ion_guard(run_dir)
+            guard_explicit = "ion_guard" in rc.fe_sim.model_fields_set
+            guard = sim_cfg.ion_guard if guard_explicit or prior_guard is None else prior_guard
+            if prior_guard is not None and guard != prior_guard:
+                if requested_run_id != "auto":
+                    raise ValueError(f"Existing SDR ion guard is {prior_guard!r} in {run_dir}. "
+                                     f"Use a fresh run ID for {guard!r}.")
+                mode_changed = True
         prep = resolve_preparation(rc, sim_cfg, yaml_dir, run_dir, raw_payload)
         different_prep = not compatible_preparation(run_dir, prep.identity)
         if different_prep and requested_run_id != "auto":
@@ -1449,6 +1460,9 @@ def _run_from_yaml_impl(
         ):
             if not compatible_preparation(run_dir, prep.identity, reserve=True):
                 raise ValueError(f"A concurrent run reserved different preparation inputs in {run_dir}.")
+            if uses_ion_guard:
+                sim_cfg = sim_cfg.model_copy(update={"ion_guard": guard})
+                logger.info("Resolved SDR ion guard in {}: {}", run_id, guard)
             if is_dd_solvent:
                 pin_dd_solvent_mode(run_dir, mode)
                 sim_cfg = sim_cfg.model_copy(update={"dd_solvent_restraint": mode})

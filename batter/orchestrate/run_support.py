@@ -21,6 +21,7 @@ from typing import Any, Dict, Tuple, Type
 import yaml
 from loguru import logger
 
+from batter.config.utils import coerce_yes_no
 from batter.utils.dd_solvent import dd_solvent_window_evidence, require_dd_solvent_mode
 from batter.systems.core import SystemBuilder
 from batter.systems.mabfe import MABFEBuilder
@@ -76,6 +77,25 @@ def dd_solvent_payload(payload: dict, mode: str) -> dict:
     config = payload["config"]
     fe_sim = {**(config.get("fe_sim") or {}), "dd_solvent_restraint": mode}
     return {**payload, "config": {**config, "fe_sim": fe_sim}}
+
+
+def stored_ion_guard(run_dir: Path) -> str | None:
+    """Recover the resolved ensemble when reusing a run across the default change."""
+    path = run_dir / "artifacts" / "config" / "sim.resolved.yaml"
+    if path.is_file():
+        data = yaml.safe_load(path.read_text())
+        if not isinstance(data, dict):
+            raise ValueError(f"Unreadable resolved simulation configuration in {path}")
+        if data.get("ion_guard") is not None:
+            return coerce_yes_no(data["ion_guard"])
+    # Older or portable runs may retain only the sampled restraint files.
+    observed = set()
+    for comp in ("z", "x"):
+        for rest in (run_dir / "simulations").glob(f"*/fe/{comp}/{comp}[0-9]*/disang.rest"):
+            observed.add("yes" if "#ion_guard" in rest.read_text().lower() else "no")
+    if len(observed) > 1:
+        raise ValueError(f"Existing {run_dir} contains discordant SDR ion guard settings.")
+    return next(iter(observed), None)
 
 
 @dataclass
