@@ -19,6 +19,7 @@ import numpy as np
 import pandas as pd
 from MDAnalysis.analysis import align
 from MDAnalysis.analysis.dssp import DSSP
+from MDAnalysis.lib.distances import self_capped_distance
 from loguru import logger
 
 from batter.config.utils import is_apo_ligand_path
@@ -55,6 +56,32 @@ _PROTEIN_CAP_LINK_ATOMS = {
     "NME": ("N", "C"),
     "NHE": ("N", "C"),
 }
+
+
+def _membrane_lipid_contacts(lipids: mda.AtomGroup) -> dict:
+    """Count severe inter-residue heavy-atom overlaps in the supplied periodic cell."""
+    heavy = lipids[[not name.lstrip("0123456789").upper().startswith(("H", "D"))
+                    for name in lipids.names]]
+    pairs, distances = self_capped_distance(
+        heavy.positions, max_cutoff=1.0, box=lipids.dimensions, method="nsgrid",
+    )
+    keep = heavy.resindices[pairs[:, 0]] != heavy.resindices[pairs[:, 1]]
+    pairs, distances = pairs[keep], distances[keep]
+    result = {"cutoff_angstrom": 1.0, "pair_count": len(pairs)}
+    if len(pairs):
+        index = int(np.argmin(distances))
+        result["closest_distance_angstrom"] = float(distances[index])
+        result["closest_pair"] = [
+            {"index_1based": int(atom.index) + 1, "resid": int(atom.resid),
+             "resname": atom.resname, "name": atom.name}
+            for atom in heavy[pairs[index]]
+        ]
+        logger.warning(
+            "Membrane has {} inter-residue lipid heavy-atom contacts within 1 Å "
+            "under periodic boundaries (minimum {:.3f} Å). Inspect the input cell "
+            "and lipid packing before production.", len(pairs), distances[index],
+        )
+    return result
 
 
 def _as_abs(p: str | Path | None, base: Path) -> Path | None:
@@ -864,6 +891,7 @@ class _SystemPrepRunner:
         self.ligand_ph: float = 7.4
         self.lipid_mol: List[str] = []
         self.membrane_simulation: bool = False
+        self.lipid_contacts: dict | None = None
         self.lipid_ff: str = "lipid21"
         self.overwrite: bool = False
         self.verbose: bool = False
@@ -1155,6 +1183,7 @@ class _SystemPrepRunner:
                     "Please check the lipid_mol parameter.",
                 )
             else:
+                self.lipid_contacts = _membrane_lipid_contacts(membrane_ag)
                 with open(f"{build_files_orig}/memb_opls2charmm.json", "r") as f:
                     MEMB_OPLS_2_CHARMM_DICT = json.load(f)
                 if np.any(membrane_ag.names == "O1"):
@@ -1498,7 +1527,8 @@ class _SystemPrepRunner:
                 "range": self.l1_range,
             },
             "membrane": (
-                {"lipid_mol": self.lipid_mol, "lipid_ff": self.lipid_ff}
+                {"lipid_mol": self.lipid_mol, "lipid_ff": self.lipid_ff,
+                 "lipid_contacts": self.lipid_contacts}
                 if self.membrane_simulation
                 else None
             ),

@@ -1188,3 +1188,20 @@ def test_alignment_numbering_resets_after_solvent(tmp_path):
     ])
     atoms = system_prep_mod._load_structure(str(pdb)).select_atoms("resid 10B and name CA")
     assert list(atoms.indices) == [1]
+
+
+def test_detects_lipid_overlap_across_box_faces(tmp_path):
+    pdb = tmp_path / "cell.pdb"
+    _write_pdb(pdb, [
+        _atom_line(1, "C1", "PC", "L", 1, 0.1, 5, 5, "C"),
+        _atom_line(2, "C2", "PC", "L", 1, 0.5, 5, 5, "C"),
+        _atom_line(3, "C3", "PC", "L", 2, 19.9, 5, 5, "C"),
+        _atom_line(4, "H1", "PC", "L", 2, 0.1, 5, 5, "H"),
+    ])
+    u = mda.Universe(str(pdb))
+    u.dimensions = [20, 20, 20, 90, 90, 90]
+    report = system_prep_mod._membrane_lipid_contacts(u.atoms)
+    assert report["pair_count"] == 2
+    assert report["closest_distance_angstrom"] == pytest.approx(0.2, abs=1e-5)
+    assert {a["index_1based"] for a in report["closest_pair"]} == {1, 3}
+    assert system_prep_mod._membrane_lipid_contacts(u.atoms[:2])["pair_count"] == 0
