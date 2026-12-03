@@ -6,6 +6,7 @@ import csv
 import hashlib
 import json
 import math
+import sys
 
 import numpy as np
 from importlib.resources import files as package_files
@@ -58,10 +59,13 @@ def _atom_groups(parm, ligand, lipid_names, salts):
                 head = atoms.get("O1" if name == "CHL" else "O3")
             if head is not None:
                 groups["heads"].append(head.idx + 1)
-            if all(a in atoms for a in chiral):
+            glycerol = all(a in atoms for a in chiral)
+            if glycerol:
                 groups["torsions"].append(([atoms[a].idx + 1 for a in chiral], -120.0))
-            if name not in {"CHL", "CHL1"}:
-                # A cis chain alkene is CH=CH with one carbon on either side.
+            # Whole glycerophospholipids contain their own acyl chains. In
+            # Lipid21 those chains are separate residues. The sphingosine SA
+            # fragment also contains CH=CH, but its native double bond is trans.
+            if glycerol or name in {"OL", "LEO", "AR", "DHA"}:
                 alkene = {
                     atom
                     for atom in residue.atoms
@@ -157,7 +161,13 @@ def write_profile(ctx):
         # Amber volume trials evaluate native forces. Release the external
         # head bias before pressure coupling, retaining native &rst torsions.
         head_k = 1000.0 if membrane and i == 1 else 0.0
-        controls = ["  ntf=2,", "  ntc=2,", f"  cut={sim.cut},", "  iwrap=0,", "  ntxo=2,"]
+        # Newly packed hydrogens must be free to move along their bonds in
+        # minimization. Dynamics uses SHAKE and omits the corresponding forces.
+        bond_control = 1 if i == 0 else 2
+        controls = [
+            f"  ntf={bond_control},", f"  ntc={bond_control},",
+            f"  cut={sim.cut},", "  iwrap=0,", "  ntxo=2,",
+        ]
         if i == 0:
             controls += ["  imin=1, maxcyc=2000, ncyc=500, ntpr=50, ntb=1,"]
         else:
@@ -252,6 +262,12 @@ def write_head_restraints(work, stage):
     atomic_write_text(work / f"profile-{stage}.plumed", "\n".join(lines) + "\n")
 
 
+def _installed_plumed_kernel():
+    extension = "dylib" if sys.platform == "darwin" else "so"
+    candidate = Path(sys.prefix) / "lib" / f"libplumedKernel.{extension}"
+    return candidate if candidate.is_file() else None
+
+
 def check_identity(work, profile):
     marker = work / RUN_ID
     if profile == "batter":
@@ -326,12 +342,13 @@ def stage_result(work, index, *, verify):
 
 
 if __name__ == "__main__":
-    import sys
-
     if sys.argv[1] == "identity":
         check_identity(Path.cwd(), sys.argv[2])
     elif sys.argv[1] == "heads":
         write_head_restraints(Path.cwd(), int(sys.argv[2]))
+        kernel = _installed_plumed_kernel()
+        if kernel is not None:
+            print(kernel)
     elif sys.argv[1] in {"verify", "complete"}:
         stage_result(Path.cwd(), int(sys.argv[2]), verify=sys.argv[1] == "verify")
     else:

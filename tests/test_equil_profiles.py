@@ -10,6 +10,17 @@ from batter._internal.parmed_compat import import_parmed
 from batter.config import load_run_config
 
 
+@pytest.mark.parametrize("platform,extension", [("linux", "so"), ("darwin", "dylib")])
+def test_profile_kernel_from_active_python_environment(tmp_path, monkeypatch, platform, extension):
+    monkeypatch.setattr(profile.sys, "prefix", str(tmp_path))
+    monkeypatch.setattr(profile.sys, "platform", platform)
+    assert profile._installed_plumed_kernel() is None
+    library = tmp_path / "lib" / f"libplumedKernel.{extension}"
+    library.parent.mkdir()
+    library.touch()
+    assert profile._installed_plumed_kernel() == library
+
+
 @pytest.mark.parametrize(
     "mode,lipids,valid",
     [
@@ -88,6 +99,11 @@ def test_profile_uses_native_amber_torsions_and_releases_head_bias_before_pressu
     assert [s["duration_ps"] for s in plan["stages"]] == [0, 100, 200, 1000, 1000]
     assert [s["head_k_kj_mol_nm2"] for s in plan["stages"]] == [0, 1000, 0, 0, 0]
     assert [s["torsion_k_kj_mol_rad2"] for s in plan["stages"]] == [1000, 1000, 400, 200, 0]
+    minimization = (tmp_path / "mini.in").read_text()
+    assert "ntc=1," in minimization and "ntf=1," in minimization
+    for i in range(1, 5):
+        dynamics = (tmp_path / f"profile-{i}.in").read_text()
+        assert "ntc=2," in dynamics and "ntf=2," in dynamics
     for i in (2, 3, 4):
         deck = (tmp_path / f"profile-{i}.in").read_text()
         assert "plumed" not in deck
@@ -101,3 +117,19 @@ def test_profile_uses_native_amber_torsions_and_releases_head_bias_before_pressu
     profile.write_head_restraints(tmp_path, 1)
     bias = (tmp_path / "profile-1.plumed").read_text()
     assert "ARG=d1.z AT=0 KAPPA=1000" in bias and "ARG=d12.z AT=0 KAPPA=1000" in bias
+
+
+def test_sphingomyelin_trans_sphingosine_keeps_its_force_field_geometry():
+    pmd = import_parmed()
+    structure = pmd.Structure()
+    for resname, name, element in (
+        ("SPM", "P31", 15), ("SPM", "C1", 6),
+        ("SA", "C12", 6), ("SA", "C13", 6), ("SA", "C14", 6),
+        ("SA", "H2R", 1), ("SA", "H3R", 1),
+    ):
+        structure.add_atom(pmd.Atom(name=name, atomic_number=element), resname, 1 if resname == "SPM" else 2)
+    for a, b in ((1, 2), (2, 3), (3, 4), (2, 5), (3, 6)):
+        structure.bonds.append(pmd.Bond(structure.atoms[a], structure.atoms[b]))
+    groups = profile._atom_groups(structure, "LIG", profile._lipid_names(["PSM"]), set())
+    assert groups["heads"] == [1]
+    assert groups["torsions"] == []

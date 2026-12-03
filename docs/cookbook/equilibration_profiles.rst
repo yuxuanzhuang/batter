@@ -57,7 +57,9 @@ the independent ``fe_sim.eq_steps`` sampling budget.
 Amber uses :math:`w\,d^2` for Cartesian restraints (笛卡尔位置约束).
 These weights give the same local harmonic energy as
 :math:`\tfrac12 k d^2` with force constants 10, 5, 2 and 0.5
-kcal/mol/Å². The minimizations reference the prepared coordinates. All
+kcal/mol/Å². The minimizations reference the prepared coordinates and allow
+bonds to hydrogen to relax. The dynamics stages constrain these bonds
+with SHAKE (键长约束算法). All
 four dynamics stages read the same post-minimization coordinate file.
 Amber's native Monte Carlo barostat (蒙特卡洛恒压器) can rescale the
 Cartesian reference coordinates during volume moves. This differs from
@@ -72,8 +74,9 @@ Membrane forces
 The NVT stage holds each phospholipid phosphorus and cholesterol head oxygen
 along the membrane normal (膜法线) with :math:`k=1000` kJ/mol/nm². Lateral
 motion remains free. This stage requires an Amber executable with PLUMED
-support and a loadable PLUMED kernel (内核). Set ``PLUMED_KERNEL`` to the
-installed ``libplumedKernel`` if the runtime does not discover it.
+support and a loadable PLUMED kernel (内核). BATTER uses the
+``libplumedKernel`` installed under the active Python environment's
+``lib`` directory. Set ``PLUMED_KERNEL`` to select a different installation.
 AmberTools SANDER was exercised with PLUMED 2.9.2 and 2.10.2.
 
 The membrane variant releases the head restraints before the first
@@ -86,7 +89,9 @@ membrane systems so this difference is an explicit choice.
 
 Native Amber dihedral restraints (二面角约束) hold glycerol stereochemistry
 and cis acyl-chain double bonds through minimization, NVT and the first two
-NPT stages. Their harmonic force constants are 1000, 1000, 400 and
+NPT stages. Sphingomyelin (鞘磷脂) retains its force-field trans sphingosine
+double bond (鞘氨醇反式双键). The harmonic force constants for the staged
+dihedral restraints are 1000, 1000, 400 and
 200 kJ/mol/rad². They are released in final NPT. The generated
 ``equilibration-profile.json`` lists the topology atom indices, target
 dihedrals, physical durations, time step and Amber input checksums.

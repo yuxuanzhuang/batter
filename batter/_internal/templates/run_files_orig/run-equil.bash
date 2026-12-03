@@ -211,7 +211,7 @@ mini_input="mini.in"
 noshake_mini_input="mini_noshake.in"
 if ! should_skip_eq_step "Minimization" "mini.rst7"; then
     run_minimization_cuda "$mini_input" "mini.out" "mini.rst7" "mini.nc" "$INPCRD"
-    if minimization_failed_for_noshake_retry "mini.out" "mini.rst7"; then
+    if [[ $equil_profile == batter ]] && minimization_failed_for_noshake_retry "mini.out" "mini.rst7"; then
         echo "[WARN] Minimization with ntf=2, ntc=2 failed; retrying with ntf=1, ntc=1."
         archive_failed_job_files "$retry_count" "$log_file" mini.rst7
         rm -f "$log_file" mini.rst7 mini.nc mini.out
@@ -226,7 +226,7 @@ if ! should_skip_eq_step "Minimization" "mini.rst7"; then
         echo "[WARN] CUDA minimization energy did not pass threshold; CPU Minimization 2 will validate and relax mini.rst7."
     fi
 else
-    if [[ -f "$noshake_mini_input" ]]; then
+    if [[ $equil_profile == batter && -f "$noshake_mini_input" ]]; then
         mini_input="$noshake_mini_input"
     fi
 fi
@@ -292,7 +292,10 @@ if [[ $equil_profile != batter ]]; then
             fi
             require_nonempty_file_or_attempt_fail "$previous" "[ERROR] Missing staged restart $previous."
             if grep -Eq "^[[:space:]]*plumed=1," "${tag}.in"; then
-                python -m batter._internal.ops.equil_profile heads "$i"
+                profile_kernel=$(python -m batter._internal.ops.equil_profile heads "$i")
+                if [[ -z ${PLUMED_KERNEL+x} && -n $profile_kernel ]]; then
+                    export PLUMED_KERNEL="$profile_kernel"
+                fi
                 rm -f "${tag}-head-bias.dat"
             fi
             print_and_run "$PMEMD_EXEC -O -i ${tag}.in -p $PRMTOP_MERGED -c $previous -ref mini2.rst7 -o ${tag}.out -r ${tag}.rst7 -x ${tag}.nc >> \"$log_file\" 2>&1"
