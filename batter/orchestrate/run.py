@@ -64,7 +64,11 @@ from batter.orchestrate.results_io import (
 )
 from batter.orchestrate.run_support import (
     compute_run_signature as _compute_run_signature,
+    dd_solvent_payload,
     generate_run_id,
+    hash_run_payload,
+    pin_dd_solvent_mode,
+    stored_dd_solvent_mode,
     ligand_names_path as _ligand_names_path,
     load_stored_ligand_names as _load_stored_ligand_names,
     payload_path as _payload_path,
@@ -1390,7 +1394,8 @@ def _run_from_yaml_impl(
     builder = _select_system_builder(rc.protocol, rc.run.system_type)
 
     requested_run_id = getattr(rc.run, "run_id", "auto")
-    config_signature, config_payload = _compute_run_signature(path, run_overrides)
+    raw_signature, raw_payload = _compute_run_signature(path, run_overrides)
+    is_dd_solvent = bool({"f", "w"}.intersection(getattr(sim_cfg, "components", []) or []))
 
     while True:
         run_id, run_dir = select_run_id(
@@ -1404,8 +1409,29 @@ def _run_from_yaml_impl(
             run_state["run_dir"] = run_dir
         stored_sig, sig_path = _stored_signature(run_dir)
         stored_payload = _stored_payload(run_dir)
-        if _resolve_signature_conflict(
-            stored_sig,
+        config_signature, config_payload = raw_signature, raw_payload
+        comparable_sig = stored_sig
+        mode_changed = False
+        if is_dd_solvent:
+            prior = stored_dd_solvent_mode(run_dir, stored_payload)
+            explicit = "dd_solvent_restraint" in rc.fe_sim.model_fields_set
+            mode = sim_cfg.dd_solvent_restraint if explicit or not prior else prior
+            mode_changed = prior is not None and prior != mode
+            if mode_changed and requested_run_id != "auto":
+                raise ValueError(
+                    f"DD solvent production in {run_dir} uses {prior!r}. Set "
+                    f"fe_sim.dd_solvent_restraint to {prior!r} to resume, or use a fresh run ID "
+                    f"for {mode!r}."
+                )
+            config_payload = dd_solvent_payload(raw_payload, mode)
+            config_signature = hash_run_payload(config_payload)
+            # Migrate an otherwise identical old hash that predates the field.
+            if prior and stored_payload and stored_sig == hash_run_payload(stored_payload):
+                comparable_sig = hash_run_payload(dd_solvent_payload(stored_payload, prior))
+            elif prior and stored_sig == raw_signature:
+                comparable_sig = config_signature
+        if not mode_changed and _resolve_signature_conflict(
+            comparable_sig,
             config_signature,
             requested_run_id,
             rc.run.allow_run_id_mismatch,
@@ -1414,15 +1440,18 @@ def _run_from_yaml_impl(
             stored_payload=stored_payload,
             current_payload=config_payload,
         ):
+            if is_dd_solvent:
+                pin_dd_solvent_mode(run_dir, mode)
+                sim_cfg = sim_cfg.model_copy(update={"dd_solvent_restraint": mode})
+                logger.info("Traditional DD solvent production mode: {}", mode)
             break
-        logger.info(
-            f"Existing execution {run_dir} uses different configuration hash ({stored_sig[:12]}); creating a fresh run.",
-        )
-        requested_run_id = "auto"
-        run_id = generate_run_id(rc.protocol, rc.create.system_name)
-        run_dir = Path(rc.run.output_folder) / "executions" / run_id
-        run_dir.mkdir(parents=True, exist_ok=True)
-        continue
+        logger.info("Configuration changed for {}; selecting a fresh execution.", run_dir)
+        base_id = generate_run_id(rc.protocol, rc.create.system_name)
+        requested_run_id = base_id
+        sequence = 1
+        while (run_dir.parent / requested_run_id).exists():
+            requested_run_id = f"{base_id}-{sequence}"
+            sequence += 1
 
     logger.info(f"Using run_id='{run_id}' under {run_dir}")
     _, sig_path = _stored_signature(run_dir)
@@ -1672,6 +1701,8 @@ def _run_from_yaml_impl(
         _require_rbfe_network_has_pairs(config_dir)
     if overrides_path.exists():
         upd = json.loads(overrides_path.read_text()) or {}
+        if is_dd_solvent and upd.get("dd_solvent_restraint", sim_cfg.dd_solvent_restraint) != sim_cfg.dd_solvent_restraint:
+            raise ValueError(f"Conflicting DD solvent restraint override in {overrides_path}.")
         sim_cfg_updated = sim_cfg.model_copy(
             update={k: v for k, v in upd.items() if v is not None}
         )

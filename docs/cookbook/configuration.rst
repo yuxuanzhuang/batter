@@ -284,7 +284,7 @@ resolved :class:`~batter.config.simulation.SimulationConfig`:
 Traditional DD solvent legs
 ---------------------------
 
-New traditional double-decoupling (DD，双重去耦) runs sample the free
+New traditional double-decoupling (DD，双解耦) runs sample the free
 ligand in the solvent charge and Lennard-Jones legs (``f`` and ``w``).
 The default ``fe_sim.dd_solvent_restraint: none`` removes ligand positional
 restraints (配体位置约束) during production. Preparation retains its restraints.
@@ -296,6 +296,12 @@ This applies 50 kcal/mol/Å² to every solvent ligand atom during production,
 including both charge copies. It restricts the ligand’s internal
 conformational ensemble (构象系综). The historical analysis includes no
 free-energy term for releasing these atom-wise restraints in solvent.
+
+When resuming an existing DD execution, omitting the setting inherits the
+recorded solvent production mode. To compare the two modes, give each a
+separate run ID (运行标识). Analysis checks the Amber controls recorded by
+each solvent window and rejects mixtures of free and position-restrained
+production samples. Outputs without readable controls are marked unverified.
 
 ABFE bulk-ligand restraint
 --------------------------

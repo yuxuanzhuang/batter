@@ -8,7 +8,9 @@ helpers to keep ``run.py`` focused on orchestration flow.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import fcntl
 import hashlib
+import os
 import json
 from pathlib import Path
 from typing import Any, Dict, Tuple, Type
@@ -16,6 +18,7 @@ from typing import Any, Dict, Tuple, Type
 import yaml
 from loguru import logger
 
+from batter.utils.dd_solvent import dd_solvent_window_evidence, require_dd_solvent_mode
 from batter.systems.core import SystemBuilder
 from batter.systems.mabfe import MABFEBuilder
 from batter.systems.masfe import MASFEBuilder
@@ -58,8 +61,75 @@ def compute_run_signature(
         "config": normalize_for_hash(sim_only),
         "run_overrides": {},  # execution knobs intentionally excluded
     }
+    return hash_run_payload(payload), payload
+
+
+def hash_run_payload(payload: dict) -> str:
     frozen = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(frozen).hexdigest(), payload
+    return hashlib.sha256(frozen).hexdigest()
+
+
+def dd_solvent_payload(payload: dict, mode: str) -> dict:
+    config = payload["config"]
+    fe_sim = {**(config.get("fe_sim") or {}), "dd_solvent_restraint": mode}
+    return {**payload, "config": {**config, "fe_sim": fe_sim}}
+
+
+def pin_dd_solvent_mode(run_dir: Path, mode: str) -> None:
+    """Reserve one production convention before concurrent managers can stage inputs."""
+    identity = run_dir / "artifacts" / "config" / "dd_solvent_restraint"
+    identity.parent.mkdir(parents=True, exist_ok=True)
+    with identity.open("a+") as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        stream.seek(0)
+        recorded = stream.read().strip()
+        if recorded:
+            require_dd_solvent_mode({recorded: identity}, mode)
+        else:
+            stream.write(mode + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+
+
+def stored_dd_solvent_mode(run_dir: Path, recorded_payload: dict | None) -> str | None:
+    """Reconcile run configuration, generated windows and retained production headers."""
+    evidence = {}
+    config_dir = run_dir / "artifacts" / "config"
+    identity = config_dir / "dd_solvent_restraint"
+    if identity.is_file():
+        with identity.open() as stream:
+            fcntl.flock(stream, fcntl.LOCK_SH)
+            recorded = stream.read().strip()
+        if recorded:
+            evidence[recorded] = identity
+    resolved = config_dir / "sim.resolved.yaml"
+    if resolved.is_file():
+        data = yaml.safe_load(resolved.read_text())
+        if not isinstance(data, dict):
+            raise ValueError(f"Unreadable resolved simulation configuration in {resolved}")
+        components = data.get("components") or ()
+        if data.get("fe_type") in {"dd", "dd-rest"} or {"f", "w"}.intersection(components):
+            mode = data.get("dd_solvent_restraint", "legacy_all_atoms")
+            evidence[mode] = resolved
+    if recorded_payload:
+        fe_sim = recorded_payload.get("config", {}).get("fe_sim") or {}
+        mode = fe_sim.get("dd_solvent_restraint")
+        if mode is not None:
+            evidence[mode] = payload_path(run_dir)
+    recorded_evidence = dict(evidence)
+    for comp in ("f", "w"):
+        for comp_dir in (run_dir / "simulations").glob(f"*/fe/{comp}"):
+            for window in comp_dir.iterdir():
+                suffix = window.name[len(comp):]
+                if window.name.startswith(comp) and (suffix == "-1" or suffix.isdigit()):
+                    if window.is_dir():
+                        window_evidence = dd_solvent_window_evidence(window)
+                        require_dd_solvent_mode({**recorded_evidence, **window_evidence}, None)
+                        evidence.update(window_evidence)
+    for mode, source in evidence.items():
+        if mode not in {"none", "legacy_all_atoms", "unknown", "position_restrained"}:
+            raise ValueError(f"Invalid DD solvent restraint {mode!r} in {source}")
+    return require_dd_solvent_mode(evidence, None)
 
 
 def stored_signature(run_dir: Path) -> tuple[str | None, Path]:

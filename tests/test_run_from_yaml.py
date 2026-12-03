@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import json
 import shutil
 import os
 import subprocess
@@ -357,3 +358,161 @@ def test_cli_rbfe_lomap_dry_run(tmp_path: Path) -> None:
         sys.stderr.write(f"\n--- STDOUT (rbfe_lomap.yaml) ---\n{proc.stdout}\n")
 
     assert proc.returncode == 0
+
+
+@pytest.mark.parametrize(
+    "recorded_mode, requested_mode, expected",
+    [
+        ("historical", None, "legacy_all_atoms"),
+        ("historical", "legacy_all_atoms", "legacy_all_atoms"),
+        ("historical", "none", "conflict"),
+        ("none", "legacy_all_atoms", "conflict"),
+        (None, None, "none"),
+    ],
+)
+def test_dd_solvent_resume_uses_recorded_hamiltonian(
+    tmp_path, monkeypatch, recorded_mode, requested_mode, expected
+):
+    import yaml
+    from batter.orchestrate import run_support
+
+    root = tmp_path / "out"
+    ligand = tmp_path / "LIG.sdf"
+    ligand.touch()
+    run_dir = root / "executions" / "rep1"
+    config_dir = run_dir / "artifacts" / "config"
+    config_dir.mkdir(parents=True)
+    settings = {
+        "protocol": "dd",
+        "run": {"output_folder": str(root), "run_id": "rep1", "allow_run_id_mismatch": True},
+        "create": {"system_name": "SYS", "ligand_paths": {"LIG": str(ligand)}},
+        "fe_sim": {"lambdas": [0.0, 1.0], "n_steps": dict.fromkeys("evfw", 100)},
+    }
+    infile = tmp_path / "run.yaml"
+    infile.write_text(yaml.safe_dump(settings))
+    if recorded_mode:
+        resolved = {"fe_type": "dd"}
+        if recorded_mode != "historical":
+            resolved["dd_solvent_restraint"] = recorded_mode
+        (config_dir / "sim.resolved.yaml").write_text(yaml.safe_dump(resolved))
+        signature, payload = run_support.compute_run_signature(infile, None)
+        (config_dir / "run_config.hash").write_text(signature)
+        (config_dir / "run_config.normalized.json").write_text(json.dumps(payload))
+    if requested_mode is not None:
+        settings["fe_sim"]["dd_solvent_restraint"] = requested_mode
+        infile.write_text(yaml.safe_dump(settings))
+    original = {p: p.read_bytes() for p in config_dir.iterdir()}
+
+    class StubBuilder:
+        def build(self, system, _):
+            return system
+
+        def make_child_for_ligand(self, system, ligand_name, path):
+            return None
+
+    monkeypatch.setattr(run_mod, "_preflight_required_python_packages", lambda: None)
+    monkeypatch.setattr(run_mod, "register_local_handlers", lambda _: None)
+    monkeypatch.setattr(run_mod, "_select_system_builder", lambda *_: StubBuilder())
+
+    class ConfigChecked(Exception):
+        pass
+
+    def check_pipeline(template, sim):
+        assert sim.dd_solvent_restraint == expected
+        raise ConfigChecked
+
+    monkeypatch.setattr(run_mod, "select_pipeline", lambda *a, **kw: run_mod.Pipeline([]))
+    monkeypatch.setattr(run_mod, "_build_per_ligand_pipeline", check_pipeline)
+    if expected == "conflict":
+        with pytest.raises(ValueError, match="fresh run ID"):
+            run_from_yaml(infile)
+        assert original == {p: p.read_bytes() for p in config_dir.iterdir()}
+    else:
+        with pytest.raises(ConfigChecked):
+            run_from_yaml(infile)
+        saved = json.loads((config_dir / "run_config.normalized.json").read_text())
+        assert saved["config"]["fe_sim"]["dd_solvent_restraint"] == expected
+        assert yaml.safe_load((config_dir / "sim.resolved.yaml").read_text())["dd_solvent_restraint"] == expected
+
+
+@pytest.mark.parametrize("converted", [True, False])
+def test_dd_resume_identifies_executed_controls_without_saved_config(tmp_path, converted):
+    from batter.orchestrate.run_support import stored_dd_solvent_mode
+
+    window = tmp_path / "simulations" / "A" / "fe" / "f" / "f00"
+    window.mkdir(parents=True)
+    (window / "vac.pdb").write_text(
+        "HETATM    1  Pb  DUM A   1       0.000   0.000   0.000  1.00  0.00          PB\n"
+        "HETATM    2  C1  LIG A   2       1.000   0.000   0.000  1.00  0.00           C\n"
+        "HETATM    3  C1  LIG A   3       1.000   0.000   0.000  1.00  0.00           C\n"
+    )
+    mask = "" if converted else "restraintmask=':LIG',"
+    groups = "Converted from restraintmask\n50\nATOM 2 3\nEND\nEND\n" if converted else ""
+    out = window / "md-00.out"
+    out.write_text(
+        "&cntrl\n ntr=1, timask1=':2', timask2=':3',\n"
+        f" restraint_wt=5.0D+01, {mask}\n/\n{groups}"
+        "3.  ATOMIC COORDINATES AND VELOCITIES\n"
+    )
+    assert stored_dd_solvent_mode(tmp_path, None) == "legacy_all_atoms"
+    (window / "mdin-template").write_text("&cntrl\n ntr=0,\n/\n")
+    with pytest.raises(ValueError, match="Conflicting"):
+        stored_dd_solvent_mode(tmp_path, None)
+    (window / "mdin-template").unlink()
+    out.write_text(out.read_text().replace("ATOM 2 3", "ATOM 1 3").replace(":LIG", "@CA"))
+    with pytest.raises(ValueError, match="Non-legacy"):
+        stored_dd_solvent_mode(tmp_path, None)
+
+
+def test_cold_dd_resume_rejects_unresolved_or_custom_production(tmp_path):
+    from batter.orchestrate.run_support import stored_dd_solvent_mode
+
+    window = tmp_path / "simulations" / "A" / "fe" / "w" / "w01"
+    window.mkdir(parents=True)
+    out = window / "mdin-00.out"
+    out.write_text("&cntrl\n irest=0, ntr=1, restraint_wt=5, restraintmask='@CA'\n/\n")
+    with pytest.raises(ValueError, match="weight"):
+        stored_dd_solvent_mode(tmp_path, None)
+    out.write_text("&cntrl\n ntr=1,\n/\n")
+    with pytest.raises(ValueError, match="Cannot verify"):
+        stored_dd_solvent_mode(tmp_path, None)
+    out.unlink()
+    (window / "md-00.rst7").touch()
+    with pytest.raises(ValueError, match="Missing"):
+        stored_dd_solvent_mode(tmp_path, None)
+
+
+def test_concurrent_dd_modes_cannot_share_execution(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from batter.orchestrate.run_support import pin_dd_solvent_mode, stored_dd_solvent_mode
+
+    def reserve(mode):
+        try:
+            pin_dd_solvent_mode(tmp_path, mode)
+        except ValueError:
+            return None
+        return mode
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        modes = list(pool.map(reserve, ["none", "legacy_all_atoms"]))
+    assert [mode for mode in modes if mode] == [stored_dd_solvent_mode(tmp_path, None)]
+
+
+def test_dd_builder_refuses_to_replace_started_window(tmp_path):
+    from types import SimpleNamespace
+    from batter._internal.builders.fe_alchemical import AlchemicalFEBuilder
+
+    comp_dir = tmp_path / "fe" / "f"
+    window = comp_dir / "f00"
+    window.mkdir(parents=True)
+    old = window / "md-00.out"
+    old.write_text("&cntrl\n ntr=0\n/\n")
+    builder = AlchemicalFEBuilder(
+        ligand="LIG", residue_name="LIG", param_dir_dict={},
+        sim_config=SimpleNamespace(dd_solvent_restraint="legacy_all_atoms"),
+        component="f", component_windows=[0.0, 1.0], working_dir=comp_dir,
+        system_root=tmp_path, win=0,
+    )
+    with pytest.raises(ValueError, match="fresh run ID"):
+        builder.build()
+    assert old.read_text() == "&cntrl\n ntr=0\n/\n"

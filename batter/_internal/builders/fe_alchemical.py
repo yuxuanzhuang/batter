@@ -16,6 +16,18 @@ from batter.utils import (
 class AlchemicalFEBuilder(BaseBuilder):
     stage = "fe"
 
+    def build(self) -> "AlchemicalFEBuilder":
+        # The base builder resets or copies into this directory before rendering.
+        if self.comp in {"f", "w"} and self.window_dir.is_dir():
+            from batter.utils.dd_solvent import dd_solvent_window_evidence, require_dd_solvent_mode
+
+            evidence = dd_solvent_window_evidence(self.window_dir)
+            identity = self.ctx.system_root / "artifacts" / "config" / "dd_solvent_restraint"
+            if identity.is_file():
+                evidence[identity.read_text().strip()] = identity
+            require_dd_solvent_mode(evidence, self.ctx.sim.dd_solvent_restraint)
+        return super().build()
+
     def _build_complex(self) -> bool:
         """Dispatch component-specific build_complex"""
         from batter._internal.ops import build_complex  # noqa: F401
