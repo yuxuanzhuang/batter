@@ -28,6 +28,8 @@ __all__ = [
 ]
 
 _BACKBONE_ANCHOR_NAMES = ("CA",)
+PEPTIDE_CAP_NAMES = {"ACE", "NMA", "NME", "NHE"}
+AMINO_ACID_SELECTION = "protein and not resname ACE NMA NME NHE"
 _STABLE_DSSP_CODES = {"H", "E"}
 _LIGAND_POLAR_ATOMIC_NUMBERS = {7, 8, 9, 15, 16, 17, 35, 53}
 _SALT_BRIDGE_CUTOFF = 4.0
@@ -424,13 +426,9 @@ def resolve_receptor_anchor_atoms(
 def _protein_backbone_anchor_candidates(u_prot: mda.Universe) -> mda.AtomGroup:
     name_clause = " ".join(_BACKBONE_ANCHOR_NAMES)
     candidates = u_prot.select_atoms(
-        f"protein and not resname NMA ACE and name {name_clause}"
+        f"({AMINO_ACID_SELECTION}) and name {name_clause}"
     )
-    if candidates.n_atoms >= 3:
-        return _receptor_like_anchor_candidates(candidates)
-    return _receptor_like_anchor_candidates(
-        u_prot.select_atoms(f"protein and name {name_clause}")
-    )
+    return _receptor_like_anchor_candidates(candidates)
 
 
 def _receptor_like_anchor_candidates(
@@ -794,6 +792,29 @@ def non_loop_dssp_indices(
     return selected
 
 
+def dssp_by_topology_residue(assignments, resnames):
+    """Expand an amino-acid DSSP row into the ordered, possibly capped protein.
+
+    Previous system-prep manifests included a placeholder for NME and NHE.
+    Keep incomplete amino acids at their original positions in either format.
+    """
+    row = np.asarray(assignments)
+    if row.ndim == 2:
+        row = row[-1]
+    if row.ndim != 1 or not len(row):
+        return None
+    names = np.asarray(resnames)
+    caps = np.isin(names, list(PEPTIDE_CAP_NAMES))
+    columns = ~caps
+    if np.count_nonzero(columns) != len(row):
+        columns = ~np.isin(names, ["ACE", "NMA"])
+        if np.count_nonzero(columns) != len(row) or np.any(row[caps[columns]] != "-"):
+            return None
+    result = np.full(len(names), "-", dtype=row.dtype)
+    result[columns] = row
+    return result
+
+
 def _dssp_filtered_candidates(
     candidates: mda.AtomGroup,
     protein_dssp: Any,
@@ -802,20 +823,18 @@ def _dssp_filtered_candidates(
     trim_structure_ends: int = 2,
 ) -> mda.AtomGroup:
     empty = candidates.atoms[[]]
-    protein_residues = candidates.universe.select_atoms(
-        "protein and not resname NMA ACE"
-    ).residues
-    if len(protein_residues) == 0:
+    protein_residues = candidates.universe.select_atoms("protein").residues
+    assignments = dssp_by_topology_residue(protein_dssp, protein_residues.resnames)
+    if assignments is None:
         return empty
 
     allowed_resindices = {
         int(protein_residues[idx].resindex)
         for idx in non_loop_dssp_indices(
-            protein_dssp,
+            assignments,
             min_structure_size=min_structure_size,
             trim_structure_ends=trim_structure_ends,
         )
-        if idx < len(protein_residues)
     }
 
     if not allowed_resindices:

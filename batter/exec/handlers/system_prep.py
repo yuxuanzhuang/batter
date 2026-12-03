@@ -32,6 +32,7 @@ from batter.systemprep.artifacts import (
     ligand_pdb_path,
     manifest_artifact_path,
 )
+from batter.systemprep.helpers import AMINO_ACID_SELECTION
 from batter.systems.core import SimSystem
 from batter.utils.builder_utils import (
     find_anchor_atoms,
@@ -49,7 +50,7 @@ _PROTEIN_TERMINAL_CAP_RESNAME_SET = set(_PROTEIN_TERMINAL_CAP_RESNAMES.split())
 _PROTEIN_WITH_TERMINAL_CAPS = (
     f"(protein or resname {_PROTEIN_TERMINAL_CAP_RESNAMES})"
 )
-_DSSP_PROTEIN_SELECTION = "protein and not resname NMA ACE"
+
 _DSSP_BACKBONE_NAME_GROUPS = (("N",), ("CA",), ("C",), ("O", "O1", "OT1"))
 _PROTEIN_CAP_LINK_ATOMS = {
     "ACE": ("C", "N"),
@@ -223,17 +224,17 @@ def _apply_rotation(coords: np.ndarray, rotation: np.ndarray) -> np.ndarray:
 def _fit_receptor_frame(u_prot, u_sys, selection):
     """Fit an imported system whose preparation transform is unknown."""
     mobile = u_prot.select_atoms(selection).select_atoms(
-        "name CA and not resname NMA ACE"
+        "name CA and not resname ACE NMA NME NHE"
     )
     ref = u_sys.select_atoms(selection).select_atoms(
-        "name CA and not resname NMA ACE"
+        "name CA and not resname ACE NMA NME NHE"
     )
 
     if mobile.n_atoms != ref.n_atoms:
         raise ValueError(
             f"Number of atoms in the alignment selection is different: protein_input: "
             f"{mobile.n_atoms} and system_input {ref.n_atoms} \n"
-            f"The selection string is {selection} and name CA and not resname NMA ACE\n"
+            f"The selection string is {selection} and name CA and not resname ACE NMA NME NHE\n"
             f"protein selected resids: {mobile.residues.resids}\n"
             f"system selected resids: {ref.residues.resids}\n"
             "set `protein_align` to a selection string that has the same number of atoms in both files"
@@ -1076,7 +1077,7 @@ class _SystemPrepRunner:
                     )
                     normalized_protein = mda.Universe(normalized_path)
                     protein_atoms = normalized_protein.select_atoms(
-                        _DSSP_PROTEIN_SELECTION
+                        AMINO_ACID_SELECTION
                     )
                     dssp_array = _run_dssp_by_chain_fragments(protein_atoms)
                 logger.debug(
@@ -1084,7 +1085,7 @@ class _SystemPrepRunner:
                     f"segids for {normalized_residue_count} residue(s) before DSSP."
                 )
             else:
-                protein_atoms = u_prot.select_atoms(_DSSP_PROTEIN_SELECTION)
+                protein_atoms = u_prot.select_atoms(AMINO_ACID_SELECTION)
                 dssp_array = _run_dssp_by_chain_fragments(protein_atoms)
         except Exception as exc:
             logger.warning(

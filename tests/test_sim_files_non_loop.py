@@ -294,6 +294,9 @@ def test_fe_ntwprt_atom_count_includes_ion_prefix_before_water(tmp_path: Path) -
 def test_write_sim_files_replaces_non_loop_from_dssp_manifest(tmp_path: Path) -> None:
     dssp = [["-", "H", "H", "H", "H", "-", "E", "E", "E", "E", "-", "-"]]
     ctx = _ctx(tmp_path, with_manifest=True, dssp_results=dssp)
+    (ctx.build_dir / "protein_renum.txt").write_text("".join(
+        f"ALA A {i} ALA {i}\n" for i in range(1, len(dssp[0]) + 1)
+    ))
 
     sim_files.write_sim_files(ctx, infe=False)
 
@@ -2145,3 +2148,13 @@ def test_sim_files_x_septop_enables_lambda_dependent_boresch(
     assert (windows_dir / "lambda.sch").read_text() == (
         "TypeRestBA, smooth_step2, symmetric, 1.0, 0.0\n"
     )
+
+
+@pytest.mark.parametrize("codes", ["-HHHH", "--HHHH-"])
+def test_non_loop_mask_uses_actual_amber_ids_after_multiple_caps(tmp_path, codes):
+    ctx = _ctx(tmp_path, with_manifest=True, dssp_results=[list(codes)])
+    (ctx.build_dir / "protein_renum.txt").write_text(
+        "ACE  10 ACE 1\nALA  11 ALA 2\nNME  12 NME 3\nACE B 21 ACE 4\n"
+        "ALA B 22 ALA 5\nALA B 23 ALA 6\nALA B 24 ALA 7\nALA B 25 ALA 8\nNME B 26 NME 9\n"
+    )
+    assert sim_files._resolve_non_loop_mask(ctx, shift=2) == ":6-9"

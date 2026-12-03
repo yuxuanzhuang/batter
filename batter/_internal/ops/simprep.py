@@ -1670,7 +1670,7 @@ def create_simulation_dir_x(ctx: BuildContext) -> None:
     align.alignto(
         mobile=u_alter.atoms,
         reference=u_ref.atoms,
-        select=f"({protein_align}) and name CA and not resname NMA ACE",
+        select=f"({protein_align}) and name CA and not resname ACE NMA NME NHE",
     )
     u_alter_lig = u_alter.select_atoms(f"resname {res_alt}")
     u_alter_lig.write(dest_dir / f"alter_representative_ligand.pdb")

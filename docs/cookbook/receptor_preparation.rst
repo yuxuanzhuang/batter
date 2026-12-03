@@ -87,3 +87,12 @@ BATTER inspects the supplied receptor before packing. Unsupported retained
 components are reported by chain and residue. Supply a separate ligand
 pose (配体姿势) through the ligand input. Retained receptor waters and
 supported ions are checked in the initial Amber topology in either mode.
+
+
+Protein secondary structure (蛋白质二级结构) is assigned with DSSP
+(Define Secondary Structure of Proteins，蛋白质二级结构判定). An incomplete
+amino acid keeps its sequence position. Terminal caps (末端封端基团)
+are excluded from C-alpha anchor and center-of-mass (质心) selections.
+Amber restraint masks (约束选择掩码) use the receptor residue numbers in
+``protein_renum.txt``. Older assignments containing unassigned methylamide
+cap positions can be mapped using the same table.

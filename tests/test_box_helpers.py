@@ -1975,3 +1975,27 @@ def test_protein_with_terminal_caps_selection_includes_nhe(tmp_path: Path) -> No
     assert "NHE" in set(
         universe.select_atoms(box._PROTEIN_WITH_TERMINAL_CAPS).residues.resnames
     )
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_capped_dssp_maps_complete_and_incomplete_residues_without_shifting(tmp_path, legacy):
+    from batter.systemprep.helpers import _dssp_filtered_candidates
+
+    # A methyl cap atom can be named CA. The real ALA with only N still consumes
+    # its DSSP placeholder. Secondary structure belongs to chain B.
+    table = [("ACE", "C"), ("ALA", "CA"), ("ALA", "N"), ("NME", "CA"),
+             ("ACE", "C"), *[("ALA", "CA")] * 4, ("NME", "CA")]
+    rows = [_pdb_atom(i, atom, res, "A" if i < 5 else "B", i, float(i), 0, 0, atom[0])
+            for i, (res, atom) in enumerate(table, 1)]
+    path = tmp_path / "capped.pdb"
+    path.write_text("".join(rows) + "END\n")
+    u = mda.Universe(str(path))
+    codes = list("---HHHH-" if legacy else "--HHHH")
+    out = tmp_path / "all-ligands"
+    out.mkdir()
+    (out / "manifest.json").write_text(json.dumps({"dssp": {"results": [codes]}}))
+    selected = select_protein_com_atoms(u, system_root=tmp_path)
+    assert selected.resids.tolist() == [6, 7, 8, 9]
+    anchors = _dssp_filtered_candidates(u.select_atoms("protein and name CA"), [codes],
+                                        min_structure_size=4, trim_structure_ends=0)
+    assert anchors.resids.tolist() == [6, 7, 8, 9]

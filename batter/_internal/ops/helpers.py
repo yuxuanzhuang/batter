@@ -30,6 +30,7 @@ from batter.systemprep import (
     non_loop_dssp_indices,
     select_ions_away_from_complex,
 )
+from batter.systemprep.helpers import AMINO_ACID_SELECTION, dssp_by_topology_residue
 from batter.utils import run_with_log
 
 __all__ = [
@@ -56,7 +57,7 @@ __all__ = [
 ]
 
 
-PROTEIN_COM_ATOM_SELECTION = "protein and name CA"
+PROTEIN_COM_ATOM_SELECTION = f"({AMINO_ACID_SELECTION}) and name CA"
 PROTEIN_COM_MAX_ATOMS = 50
 
 
@@ -122,12 +123,8 @@ def select_protein_com_atoms(
     if max_atoms <= 0:
         raise ValueError("max_atoms must be a positive integer")
 
-    protein_atoms = universe.select_atoms("protein and not resname NMA NME ACE")
-    calphas = universe.select_atoms(
-        "protein and not resname NMA NME ACE and name CA"
-    )
-    if calphas.n_atoms == 0:
-        calphas = universe.select_atoms(PROTEIN_COM_ATOM_SELECTION)
+    protein_atoms = universe.select_atoms(AMINO_ACID_SELECTION)
+    calphas = universe.select_atoms(PROTEIN_COM_ATOM_SELECTION)
     if calphas.n_atoms == 0:
         if protein_atoms.n_atoms == 0:
             protein_atoms = universe.select_atoms("protein")
@@ -151,24 +148,12 @@ def select_protein_com_atoms(
                 calphas.n_atoms,
             )
         else:
-            dssp = np.asarray(dssp_results)
-            if dssp.ndim > 1:
-                dssp = dssp[-1]
-            dssp = np.atleast_1d(dssp)
-            # DSSP has one assignment per amino-acid residue.  Prepared systems
-            # can also contain terminal caps (for example one NME per chain)
-            # that MDAnalysis classifies as protein despite having no CA atom.
-            # Map DSSP against CA-bearing residues so those caps cannot shift or
-            # invalidate the residue-to-secondary-structure correspondence.
-            calpha_residues = calphas.residues
-            if dssp.size != calpha_residues.n_residues:
+            residues = universe.select_atoms("protein").residues
+            dssp = dssp_by_topology_residue(dssp_results, residues.resnames)
+            if dssp is None:
                 logger.warning(
-                    "[protein-com] DSSP/CA-bearing protein residue counts differ "
-                    "({} vs {}); "
-                    "using all {} protein C-alpha atom(s).",
-                    dssp.size,
-                    calpha_residues.n_residues,
-                    calphas.n_atoms,
+                    "[protein-com] DSSP does not match the protein residue sequence; "
+                    "using all {} protein C-alpha atom(s).", calphas.n_atoms,
                 )
             else:
                 non_loop_positions = non_loop_dssp_indices(
@@ -177,7 +162,7 @@ def select_protein_com_atoms(
                     trim_structure_ends=0,
                 )
                 allowed_resindices = {
-                    int(calpha_residues[idx].resindex)
+                    int(residues[idx].resindex)
                     for idx in non_loop_positions
                 }
                 non_loop_calphas = calphas[

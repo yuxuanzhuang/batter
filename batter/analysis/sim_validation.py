@@ -317,10 +317,8 @@ class SimValidator:
         residue_ids: Sequence[int] | None = None,
     ) -> AtomGroup:
         candidates = self.universe.select_atoms(
-            'protein and not resname NMA ACE and name CA'
+            'protein and not resname ACE NMA NME NHE and name CA'
         )
-        if candidates.n_atoms == 0:
-            candidates = self.universe.select_atoms('protein and name CA')
         requested_resids = {
             int(resid)
             for resid in residue_ids or []

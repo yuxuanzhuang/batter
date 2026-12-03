@@ -29,9 +29,10 @@ from batter._internal.ops.fe_defaults import (
     DEFAULT_FE_SEED_STEPS_PER_STATE,
     fe_window_equil_steps,
 )
-from batter._internal.ops.helpers import format_ranges
+from batter._internal.ops.helpers import _load_system_prep_dssp_results, format_ranges
 from batter._internal.ops.remd import patch_mdin_file
 from batter.systemprep import non_loop_dssp_indices
+from batter.systemprep.helpers import PEPTIDE_CAP_NAMES, dssp_by_topology_residue
 from batter.utils.slurm_templates import atomic_write_text
 
 pmd = import_parmed()
@@ -989,7 +990,8 @@ def _co_alchemical_restraint_groups(
 
 
 def _non_loop_mask_from_dssp_assignments(
-    assignments: Sequence[str], *, min_len: int = 4, shift: int = 0
+    assignments: Sequence[str], *, min_len: int = 4, shift: int = 0,
+    residue_ids: Sequence[int] | None = None,
 ) -> str:
     """
     Convert DSSP assignments to a compact AMBER residue range string.
@@ -998,7 +1000,7 @@ def _non_loop_mask_from_dssp_assignments(
     their zero-based DSSP positions to shifted AMBER residue indices.
     """
     keep = [
-        idx + shift
+        (idx if residue_ids is None else residue_ids[idx]) + shift
         for idx in non_loop_dssp_indices(
             assignments,
             min_structure_size=min_len,
@@ -1008,6 +1010,16 @@ def _non_loop_mask_from_dssp_assignments(
     return format_ranges(keep)
 
 
+def _protein_renum_table(path):
+    rows = []
+    for line in path.read_text().splitlines():
+        fields = line.split()
+        if fields:
+            # The author chain column in a pdb4amber table can be blank.
+            rows.append((fields[0], fields[-2], int(fields[-1])))
+    return pd.DataFrame(rows, columns=["old_resname", "new_resname", "new_resid"])
+
+
 def _fallback_non_loop_mask_from_renum(build_dir: Path, shift: int) -> str:
     """
     Fallback to all mapped protein residues when DSSP-derived mask is unavailable.
@@ -1015,19 +1027,15 @@ def _fallback_non_loop_mask_from_renum(build_dir: Path, shift: int) -> str:
     renum_txt = build_dir / "protein_renum.txt"
     if not renum_txt.exists():
         logger.warning(
-            f"[dssp] Missing renumber map for fallback mask: {renum_txt}; using ':1'."
+            f"[dssp] Missing renumber map for fallback mask: {renum_txt}; using '@CA'."
         )
         return f"@CA"
 
-    renum_data = pd.read_csv(
-        renum_txt,
-        sep=r"\s+",
-        header=None,
-        names=["old_resname", "old_chain", "old_resid", "new_resname", "new_resid"],
-    )
+    renum_data = _protein_renum_table(renum_txt)
+    renum_data = renum_data.loc[~renum_data["new_resname"].isin(PEPTIDE_CAP_NAMES)]
     if renum_data.empty:
         logger.warning(
-            f"[dssp] Empty renumber map for fallback mask: {renum_txt}; using ':1'."
+            f"[dssp] Empty renumber map for fallback mask: {renum_txt}; using '@CA'."
         )
         return f"@CA"
 
@@ -1036,7 +1044,7 @@ def _fallback_non_loop_mask_from_renum(build_dir: Path, shift: int) -> str:
     ranges = format_ranges(ranges.tolist())
     if not ranges:
         logger.warning(
-            f"[dssp] Failed to build fallback residue ranges from {renum_txt}; using ':1'."
+            f"[dssp] Failed to build fallback residue ranges from {renum_txt}; using '@CA'."
         )
         return f"@CA"
     return f':{ranges}'
@@ -1046,56 +1054,29 @@ def _resolve_non_loop_mask(ctx: BuildContext, shift: int) -> str:
     """
     Build the `_non_loop_` replacement mask from system_prep DSSP artifacts.
     """
-    manifest_path = ctx.system_root / "all-ligands" / "manifest.json"
-    if not manifest_path.exists():
-        logger.warning(
-            f"[dssp] Missing system_prep manifest: {manifest_path}; using fallback mask."
-        )
-        return _fallback_non_loop_mask_from_renum(ctx.build_dir, shift=shift)
+    renum_dir = ctx.build_dir
+    if not (renum_dir / "protein_renum.txt").is_file() and (ctx.working_dir / "protein_renum.txt").is_file():
+        # Completed equilibrations retain this copy when cleaning q_build_files.
+        renum_dir = ctx.working_dir
+    renum_path = renum_dir / "protein_renum.txt"
+    assignments, reason = _load_system_prep_dssp_results(ctx.system_root)
+    if assignments is None or not renum_path.is_file():
+        logger.debug("[dssp] Cannot map secondary structure: {}", reason or renum_path)
+        return _fallback_non_loop_mask_from_renum(renum_dir, shift)
 
-    try:
-        manifest = json.loads(manifest_path.read_text())
-    except Exception as exc:
-        logger.warning(
-            f"[dssp] Could not parse manifest {manifest_path}: {exc}; using fallback mask."
-        )
-        return _fallback_non_loop_mask_from_renum(ctx.build_dir, shift=shift)
-
-    dssp_info = manifest.get("dssp") or {}
-    dssp_results = dssp_info.get("results")
-    if dssp_results is None:
-        dssp_json = dssp_info.get("json")
-        if dssp_json:
-            try:
-                dssp_results = json.loads(Path(dssp_json).read_text())
-            except Exception as exc:
-                logger.warning(
-                    f"[dssp] Could not read DSSP JSON {dssp_json}: {exc}; using fallback mask."
-                )
-                return _fallback_non_loop_mask_from_renum(ctx.build_dir, shift=shift)
-
-    if dssp_results is None:
-        logger.warning(
-            "[dssp] No DSSP results found in manifest; using fallback mask."
-        )
-        return _fallback_non_loop_mask_from_renum(ctx.build_dir, shift=shift)
-
-    dssp_arr = np.asarray(dssp_results)
-    if dssp_arr.size == 0:
-        logger.debug("[dssp] Empty DSSP results; using fallback mask.")
-        return _fallback_non_loop_mask_from_renum(ctx.build_dir, shift=shift)
-
-    if dssp_arr.ndim == 1:
-        assignments = dssp_arr.tolist()
-    else:
-        assignments = dssp_arr[0].tolist()
-
-    mask_ranges = _non_loop_mask_from_dssp_assignments(assignments, min_len=4, shift=shift)
+    renum = _protein_renum_table(renum_path)
+    codes = dssp_by_topology_residue(assignments, renum["old_resname"])
+    if codes is None:
+        logger.warning("[dssp] Assignment columns do not match {}; using mapped protein residues.", renum_path)
+        return _fallback_non_loop_mask_from_renum(renum_dir, shift)
+    mask_ranges = _non_loop_mask_from_dssp_assignments(
+        codes, shift=shift - 1, residue_ids=renum["new_resid"].tolist()
+    )
     if not mask_ranges:
         logger.warning(
             "[dssp] No non-loop DSSP stretches with len>=4; using fallback mask."
         )
-        return _fallback_non_loop_mask_from_renum(ctx.build_dir, shift=shift)
+        return _fallback_non_loop_mask_from_renum(renum_dir, shift=shift)
 
     logger.debug(f"[dssp] Non-loop restraint mask ranges: {mask_ranges}")
     return f':{mask_ranges}'

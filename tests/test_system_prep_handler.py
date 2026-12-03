@@ -366,6 +366,8 @@ def test_run_input_protein_dssp_splits_chains_and_skips_incomplete_residues(
     runner = _SystemPrepRunner(system, tmp_path)
     protein = tmp_path / "protein.pdb"
     _make_protein_pdb_with_incomplete_residue(protein)
+    cap = _atom_line(15, "CA", "NME", "B", 2, 10.5, 0.0, 1.0, "C")
+    protein.write_text(protein.read_text().replace("END\n", cap + "TER\nEND\n"))
     runner._protein_input = str(protein)
     runner.ligands_folder.mkdir(parents=True, exist_ok=True)
 

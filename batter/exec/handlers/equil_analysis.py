@@ -472,11 +472,9 @@ def _stable_dssp_residue_filter(
     if dssp_results is None:
         return record
 
-    candidates = universe.select_atoms(
-        "protein and not resname NMA ACE and name CA"
-    )
-    if candidates.n_atoms == 0:
-        candidates = universe.select_atoms("protein and name CA")
+    from batter.systemprep.helpers import AMINO_ACID_SELECTION
+
+    candidates = universe.select_atoms(f"({AMINO_ACID_SELECTION}) and name CA")
     if candidates.n_atoms == 0:
         record.update(
             available=False,
@@ -3178,7 +3176,7 @@ def equil_analysis_handler(
             _ = _mda_align().alignto(
                 mobile=u_rep.atoms,
                 reference=u_ref.atoms,
-                select=f"({protein_align}) and name CA and not resname NMA ACE",
+                select=f"({protein_align}) and name CA and not resname ACE NMA NME NHE",
             )
             u_rep.atoms.write(aligned_rep_output)
             if residue_name:
