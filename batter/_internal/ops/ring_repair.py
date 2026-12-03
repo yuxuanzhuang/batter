@@ -553,8 +553,15 @@ def _close_contact_score(
     moved_indices: set[int],
     *,
     cutoff: float = 2.0,
+    rotamer_reference: np.ndarray | None = None,
 ) -> tuple[float, float]:
     heavy = set(_heavy_atom_indices(structure))
+    if rotamer_reference is not None:
+        # Points on the rotation axis belong to the stationary environment.
+        moved_indices = {
+            i for i in moved_indices
+            if np.linalg.norm(coordinates[i] - rotamer_reference[i]) > 1.0e-8
+        }
     moving = np.asarray(sorted(heavy & moved_indices), dtype=int)
     environment = np.asarray(sorted(heavy - moved_indices), dtype=int)
     if moving.size == 0 or environment.size == 0:
@@ -564,6 +571,18 @@ def _close_contact_score(
         coordinates[moving, None, :] - coordinates[environment][None, :, :],
         axis=-1,
     )
+    if rotamer_reference is not None:
+        # Rigid torsions preserve local covalent geometry. Neither a bond
+        # length nor a 1–3 separation is a nonbonded steric contact.
+        columns = {index: column for column, index in enumerate(environment)}
+        for row, atom_index in enumerate(moving):
+            neighbors = structure.atoms[atom_index].bond_partners
+            excluded = {neighbor.idx for neighbor in neighbors}
+            excluded.update(
+                other.idx for neighbor in neighbors for other in neighbor.bond_partners
+            )
+            excluded_columns = [columns[i] for i in excluded if i in columns]
+            distances[row, excluded_columns] = np.inf
     penalty = np.clip(float(cutoff) - distances, 0.0, None)
     return float(np.sum(penalty * penalty)), float(np.min(distances))
 
@@ -983,7 +1002,7 @@ def repair_ring_penetrations_with_sidechain_rotamers(
                     continue
 
             score, min_distance = _close_contact_score(
-                structure, candidate, moved_indices
+                structure, candidate, moved_indices, rotamer_reference=coordinates
             )
             if (
                 best is None
@@ -994,7 +1013,7 @@ def repair_ring_penetrations_with_sidechain_rotamers(
                         score < best[1] - 1.0e-8
                         or (
                             abs(score - best[1]) <= 1.0e-8
-                            and min_distance > best[2]
+                            and min_distance > best[2] + 1.0e-8
                         )
                     )
                 )

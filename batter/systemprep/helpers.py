@@ -1084,7 +1084,8 @@ def _atom_element(atom: Any) -> str:
 
 
 def _atom_selection(atom: Any, universe: mda.Universe) -> str:
-    base = f"protein and resid {int(atom.resid)} and name {atom.name}"
+    icode = str(getattr(atom, "icode", "")).strip()
+    base = f"protein and resid {int(atom.resid)}{icode} and name {atom.name}"
     selectors = [base]
     segid = str(getattr(atom, "segid", "")).strip()
     try:
@@ -1099,7 +1100,8 @@ def _atom_selection(atom: Any, universe: mda.Universe) -> str:
 
     for selector in selectors:
         try:
-            if universe.select_atoms(selector).n_atoms == 1:
+            selected = universe.select_atoms(selector)
+            if selected.n_atoms == 1 and selected[0].index == atom.index:
                 return selector
         except Exception:
             continue

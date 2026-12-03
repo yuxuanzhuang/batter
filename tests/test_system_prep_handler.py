@@ -793,6 +793,14 @@ def test_get_alignment_reduces_xy_area_and_rotates_ligand_without_system_input(
     lig_c2_in = u_lig_in.atoms.positions[1]
     lig_c2_out = u_lig_out.atoms.positions[1]
 
+    # Match an off-axis backbone atom as well, to distinguish rotations
+    # about the line through the three C-alpha atoms.
+    oxygen_in = u_prot_in.select_atoms("resid 1 and name O")[0].position
+    oxygen_out = u_prot_out.select_atoms("resid 1 and name O")[0].position
+    assert np.linalg.norm(oxygen_out - lig_c1_out) == pytest.approx(
+        np.linalg.norm(oxygen_in - lig_c1_in), abs=0.002
+    )
+
     assert np.linalg.norm(ca_out - lig_c1_out) == pytest.approx(
         np.linalg.norm(ca_in - lig_c1_in), abs=1e-3
     )
@@ -1099,3 +1107,84 @@ def test_process_system_splits_6hty_into_three_segments(
     assert sorted(set(prot.chainIDs)) == ["A", "B", "C"]
     assert any("resid discontinuity (177 -> 190)" in warning for warning in warnings)
     assert any("resid discontinuity (432 -> 441)" in warning for warning in warnings)
+
+
+def test_alignment_keeps_solvent_in_fitted_receptor_frame(tmp_path: Path) -> None:
+    protein = tmp_path / "receptor.pdb"
+    _make_diagonal_protein_pdb(protein)
+    system_pdb = tmp_path / "solvated.pdb"
+    # An extra protein chain shifts the system backbone center far from the
+    # three selected C-alphas. The water remains adjacent to the first one.
+    _write_pdb(system_pdb, [
+        protein.read_text().split("TER\n", 1)[0],
+        _atom_line(13, "CA", "ALA", "B", 4, 80, 0, 0, "C"),
+        _atom_line(14, "O", "HOH", "W", 5, 0, 0, 3, "O"),
+    ])
+    runner = _SystemPrepRunner(SimSystem(name="SYS", root=tmp_path / "run"), tmp_path)
+    runner._protein_input = str(protein)
+    runner._system_input_pdb = runner._system_topology = str(system_pdb)
+    runner.protein_align = "chainID A"
+    runner.ligands_folder.mkdir(parents=True)
+    runner._get_alignment()
+    receptor = mda.Universe(runner._protein_aligned_pdb)
+    solvent = mda.Universe(runner._system_aligned_pdb)
+    ca = receptor.select_atoms("resid 1 and name CA")[0]
+    water = solvent.select_atoms("resname HOH")[0]
+    np.testing.assert_allclose(water.position - ca.position, [0, 0, 3], atol=0.002)
+
+
+@pytest.mark.parametrize("has_velocities", [False, True])
+@pytest.mark.parametrize("box", [None, [31, 32, 33, 85, 90, 100]])
+def test_restart_coordinates_use_only_the_cell_record(tmp_path, has_velocities, box):
+    pdb = tmp_path / "protein.pdb"
+    _make_protein_pdb(pdb)
+    universe = mda.Universe(str(pdb))
+    coords = universe.atoms.positions.copy() + 7
+    lines = ["restart\n", f"{len(coords)}\n"]
+    blocks = [coords]
+    if has_velocities:
+        blocks.append(np.full_like(coords, 12))
+    for block in blocks:
+        for pair in block.reshape(-1, 6):
+            lines.append("".join(f"{v:12.7f}" for v in pair) + "\n")
+    if box:
+        lines.append("".join(f"{v:12.7f}" for v in box) + "\n")
+    rst = tmp_path / "system.rst7"
+    rst.write_text("".join(lines))
+    system_prep_mod._load_restart_coordinates(universe, str(rst))
+    np.testing.assert_allclose(universe.atoms.positions, coords)
+    if box:
+        np.testing.assert_allclose(universe.dimensions, box)
+    else:
+        assert universe.dimensions is None
+
+
+def test_preparation_keeps_an_inserted_residue_in_its_peptide(tmp_path):
+    pdb = tmp_path / "insertion.pdb"
+    _make_diagonal_protein_pdb(pdb)
+    lines = []
+    for line in pdb.read_text().splitlines(keepends=True):
+        if line.startswith("ATOM"):
+            number, code = {1: (10, " "), 2: (10, "A"), 3: (11, " ")}[int(line[22:26])]
+            line = f"{line[:22]}{number:4d}{code}{line[27:]}"
+        lines.append(line)
+    pdb.write_text("".join(lines))
+    runner = _SystemPrepRunner(SimSystem(name="SYS", root=tmp_path / "run"), tmp_path)
+    runner._protein_input = runner._system_input_pdb = runner._system_topology = str(pdb)
+    runner.ligands_folder.mkdir(parents=True)
+    runner.protein_align = "resid 10A"
+    runner._get_alignment()
+    runner._process_system()
+    reference = mda.Universe(str(runner.ligands_folder / "reference.pdb"))
+    assert list(reference.residues.icodes) == ["", "A", ""]
+    assert set(reference.atoms.chainIDs) == {"A"}
+
+
+def test_alignment_numbering_resets_after_solvent(tmp_path):
+    pdb = tmp_path / "membrane.pdb"
+    _write_pdb(pdb, [
+        _atom_line(1, "O", "HOH", "W", 9001, 3, 2, 1, "O"),
+        _atom_line_with_segid(2, "CA", "ALA", "A", 10, 0, 0, 0, "C", icode="B"),
+    ])
+    atoms = system_prep_mod._load_structure(str(pdb)).select_atoms("resid 10B and name CA")
+    assert list(atoms.indices) == [1]

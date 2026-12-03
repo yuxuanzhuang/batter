@@ -44,6 +44,7 @@ from batter._internal.templates import BUILD_FILES_DIR as build_files_orig  # ty
 from batter.systemprep.artifacts import (
     resolve_docked_system_pdb,
     resolve_ligand_pdb,
+    system_prep_manifest_path,
 )
 
 
@@ -2855,6 +2856,50 @@ def _write_apo_anchor_outputs(
         shutil.copy2(build_dir / "dum.pdb", dum1)
 
 
+def _map_receptor_anchors(
+    masks: Sequence[str], renum: pd.DataFrame, *, reference_path: Path, manifest_path: Path
+) -> list[tuple[int, str]]:
+    """Map original receptor atoms to prepared residues, including the leading dummy."""
+    manifest = json.loads(manifest_path.read_text()) if manifest_path.is_file() else {}
+    selections = manifest.get("anchor_atom_selections") or []
+    reference = None
+    mapped = []
+    for index, mask in enumerate(masks):
+        resid, atom_name = mask.lstrip(":").split("@")
+        matches = renum[renum["old_resid"] == int(resid)]
+        if len(matches) > 1 and index < len(selections):
+            if reference is None:
+                reference = mda.Universe(str(reference_path))
+            selected = reference.select_atoms(selections[index])
+            if (
+                selected.n_atoms == 1
+                and selected[0].resid == int(resid)
+                and selected[0].name == atom_name
+            ):
+                atom = selected[0]
+                matches = matches[matches["old_chain"].astype(str) == atom.chainID]
+                if len(matches) > 1:
+                    # pdb4amber omits insertion codes in its renumbering table.
+                    # It retains the PDB residue order within each chain.
+                    siblings = [
+                        r for r in reference.residues
+                        if r.resid == atom.resid and r.atoms[0].chainID == atom.chainID
+                    ]
+                    if len(siblings) == len(matches) and len({r.icode for r in siblings}) == len(siblings):
+                        offset = siblings.index(atom.residue)
+                        matches = matches.iloc[[offset]]
+        if len(matches) != 1:
+            raise ValueError(
+                f"Receptor anchor {mask} has {len(matches)} matches in protein_renum.txt. "
+                "Check the prepared receptor and its chain-specific anchor selections."
+            )
+        entry = matches.iloc[0]
+        if entry["old_resname"] == "ILE" and atom_name == "CD":
+            atom_name = "CD1"  # _process_system converts CHARMM atom names to Amber.
+        mapped.append((int(entry["new_resid"]) + 1, atom_name))
+    return mapped
+
+
 def build_complex(ctx: BuildContext, *, infe: bool = False) -> bool:
     """
     Creates the aligned + cleaned PDBs (protein/others/lipids), finds
@@ -2991,37 +3036,12 @@ def build_complex(ctx: BuildContext, *, infe: bool = False) -> bool:
     first_res = int(u_original.residues[0].resid)
     recep_resid_num = len(mda.Universe(str(build_dir / "protein.pdb")).residues)
 
-    # Adjust protein anchors to new numbering
-    def _extract_resid(atom_spec: str) -> tuple[int, str]:
-        # e.g. ":113@CA" or "113@CA"
-        if atom_spec.startswith(":"):
-            atom_spec = atom_spec[1:]
-        r_s, a = atom_spec.split("@")
-        return int(r_s), a
-
-    h1_resid, h1_atom = _extract_resid(H1)
-    h2_resid, h2_atom = _extract_resid(H2)
-    h3_resid, h3_atom = _extract_resid(H3)
-
-    def _entry(old_res: int):
-        protein_chain = "A"
-        e = renum_data.query("old_resid == @old_res and old_chain == @protein_chain")
-        return e if not e.empty else renum_data.query("old_resid == @old_res")
-
-    h1_entry = _entry(h1_resid)
-    h2_entry = _entry(h2_resid)
-    h3_entry = _entry(h3_resid)
-    if h1_entry.empty or h2_entry.empty or h3_entry.empty:
-        renum_data.to_csv(build_dir / "protein_renum_err.txt", sep="\t", index=False)
-        raise ValueError(
-            f"Could not find one or more receptor anchors in protein sequence; "
-            f"renumber map written to {build_dir/'protein_renum_err.txt'}"
-        )
-
-    # +1 due to dummy atom
-    p1_resid = int(h1_entry["new_resid"].values[0]) + 1
-    p2_resid = int(h2_entry["new_resid"].values[0]) + 1
-    p3_resid = int(h3_entry["new_resid"].values[0]) + 1
+    (p1_resid, h1_atom), (p2_resid, h2_atom), (p3_resid, h3_atom) = _map_receptor_anchors(
+        (H1, H2, H3),
+        renum_data,
+        reference_path=build_dir / "reference.pdb",
+        manifest_path=system_prep_manifest_path(ctx.system_root),
+    )
     p1_vmd = f"{p1_resid}"
     p2_vmd = f"{p2_resid}"
 

@@ -47,6 +47,7 @@ def test_ring_penetration_detection_finds_multisite_6x19_fixture() -> None:
 
 def test_auto_ring_repair_resolves_multisite_6x19_fixture() -> None:
     structure = _load_6x19_penetrated_structure()
+    before = structure.coordinates.copy()
     initial_pairs, _, _ = _ring_penetrations(structure, structure.coordinates)
     assert len(initial_pairs) == 3
 
@@ -82,8 +83,23 @@ def test_auto_ring_repair_resolves_multisite_6x19_fixture() -> None:
     assert result.steps[2]["rotations"] == []
     assert result.steps[2]["perturbations"]
     assert result.rotations == [
-        {"label": "chi1", "axis": "CA-CB", "angle_degrees": 120.0}
+        {"label": "chi1", "axis": "CA-CB", "angle_degrees": 180.0}
     ]
+    # At +180° the nearest nonbonded contact in the side-chain search
+    # is TRP CG / ligand F2; the CA–CB bond is not a steric clash.
+    assert result.steps[0]["score"] == pytest.approx(0.0)
+    assert result.steps[0]["min_distance"] == pytest.approx(3.1274, abs=1.0e-4)
+    trp_bonds = [
+        (bond.atom1.idx, bond.atom2.idx) for bond in structure.bonds
+        if bond.atom1.residue.idx == bond.atom2.residue.idx == 0
+    ]
+    first, second = np.array(trp_bonds).T
+    after = structure.coordinates
+    np.testing.assert_allclose(
+        np.linalg.norm(after[first] - after[second], axis=1),
+        np.linalg.norm(before[first] - before[second], axis=1),
+        atol=1.0e-8, rtol=0,
+    )
     assert result.perturbations
     assert all(
         item["label"] == "ligand_local_perturbation"

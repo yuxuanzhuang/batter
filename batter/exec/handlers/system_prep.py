@@ -261,6 +261,81 @@ def _find_min_xy_box_rotation(
     return best_rotation, before_score, best_score
 
 
+def _load_structure(path: str) -> mda.Universe:
+    """Distinguish ordinary PDB insertion codes from five-digit XPDB numbering."""
+    if Path(path).suffix.lower() != ".pdb":
+        return mda.Universe(path)
+    with open(path) as source:
+        fields = []
+        for line in source:
+            if line.startswith("ENDMDL"):
+                break
+            if line.startswith(("ATOM  ", "HETATM")):
+                fields.append(line[22:27])
+    extended = any(field.isdigit() for field in fields)
+    if extended and not any(field[-1:].isalpha() for field in fields):
+        return mda.Universe(path, format="XPDB")
+
+    universe = mda.Universe(path)
+    if extended or np.any(universe.residues.resids >= 10000):
+        # The PDB reader infers wrapping when a number falls by >5000. In
+        # membrane inputs the protein can restart at 1 after thousands of waters.
+        # Restore the on-disk numbers while retaining real insertion codes.
+        _, first_atoms = np.unique(universe.atoms.resindices, return_index=True)
+        numbers = universe.residues.resids.copy()
+        codes = universe.residues.icodes.copy()
+        for i, atom in enumerate(first_atoms):
+            field = fields[atom]
+            if field.isdigit():
+                numbers[i] = int(field)
+                codes[i] = ""
+            elif field[:4].strip().lstrip("-").isdigit():
+                numbers[i] = int(field[:4])
+        universe.residues.resids = numbers
+        universe.residues.icodes = codes
+    return universe
+
+
+def _load_restart_coordinates(universe: mda.Universe, path: str) -> None:
+    """Load an Amber ASCII restart, retaining its optional periodic cell."""
+    topology_box = universe.dimensions if hasattr(universe, "trajectory") else None
+    universe.load_new(path, format="INPCRD")
+    # The MDAnalysis INPCRD reader stops after the coordinates. A box, if
+    # present, follows a whole coordinate block and optionally a velocity block.
+    lines_per_block = (len(universe.atoms) + 1) // 2
+    with open(path) as stream:
+        next(stream)  # title
+        next(stream)  # atom count and optional time
+        count = 0
+        last = ""
+        for line in stream:
+            if line.strip():
+                count += 1
+                last = line.rstrip()
+    if count in (lines_per_block, 2 * lines_per_block):
+        universe.dimensions = topology_box
+        return
+    if count not in (lines_per_block + 1, 2 * lines_per_block + 1):
+        raise ValueError(f"Unexpected number of coordinate records in {path}.")
+    fields = last.split()
+    if len(fields) not in (3, 6):
+        fields = [last[start:start + 12] for start in range(0, len(last), 12)]
+    box = [float(field) for field in fields]
+    if len(box) == 3:
+        box.extend([90.0] * 3)
+    if (len(box) != 6 or not np.isfinite(box).all() or min(box[:3]) <= 0
+            or min(box[3:]) <= 0 or max(box[3:]) >= 180):
+        raise ValueError(f"Invalid periodic cell in {path}: {box}")
+    universe.dimensions = box
+
+
+def _consecutive_residues(previous: int, previous_code: str, current: int, code: str) -> bool:
+    return current == previous + 1 or (
+        current == previous and len(code) == 1
+        and (code == "A" if not previous_code else ord(code) == ord(previous_code) + 1)
+    )
+
+
 def _split_residues_on_breaks(
     residues,
     *,
@@ -286,7 +361,10 @@ def _split_residues_on_breaks(
             str(curr_residue.resname).strip() in _PROTEIN_TERMINAL_CAP_RESNAME_SET
         )
 
-        if curr_resid != prev_resid + 1 and not (
+        if not _consecutive_residues(
+            prev_resid, getattr(prev_residue, "icode", ""),
+            curr_resid, getattr(curr_residue, "icode", ""),
+        ) and not (
             curr_is_cap and curr_resid in {prev_resid, prev_resid + 1}
         ):
             reasons.append(f"resid discontinuity ({prev_resid} -> {curr_resid})")
@@ -548,14 +626,14 @@ def _protein_segid_overrides(universe: mda.Universe) -> tuple[dict[int, str], in
             continue
 
         prev_key = current_component[-1]
-        prev_chain_id, prev_resid, _, prev_resname = prev_key
-        chain_id, resid, _, resname = residue_key
+        prev_chain_id, prev_resid, prev_code, prev_resname = prev_key
+        chain_id, resid, code, resname = residue_key
         peptide_connected = False
         if (
             prev_key not in ambiguous_residue_keys
             and residue_key not in ambiguous_residue_keys
             and chain_id == prev_chain_id
-            and resid == prev_resid + 1
+            and _consecutive_residues(prev_resid, prev_code, resid, code)
             and prev_resname not in _PROTEIN_TERMINAL_CAP_RESNAME_SET
             and resname not in _PROTEIN_TERMINAL_CAP_RESNAME_SET
         ):
@@ -798,10 +876,8 @@ class _SystemPrepRunner:
         # alignment intermediates
         self._protein_aligned_pdb: str | None = None
         self._system_aligned_pdb: str | None = None
-        self.mobile_coord: np.ndarray | None = None
-        self.ref_coord: np.ndarray | None = None
-        self.mobile_com: np.ndarray | None = None
-        self.ref_com: np.ndarray | None = None
+        self.alignment_rotation: np.ndarray | None = None
+        self.alignment_translation: np.ndarray | None = None
         self.box_rotation_matrix: np.ndarray = np.eye(3)
 
         # anchors
@@ -861,7 +937,7 @@ class _SystemPrepRunner:
         dssp_npy = self.ligands_folder / "protein_input_dssp.npy"
         dssp_json = self.ligands_folder / "protein_input_dssp.json"
         try:
-            u_prot = mda.Universe(self._protein_input)
+            u_prot = _load_structure(self._protein_input)
             _, normalized_residue_count = _protein_segid_overrides(u_prot)
             if normalized_residue_count:
                 # PDBs produced by some membrane builders assign a segid only to
@@ -908,13 +984,9 @@ class _SystemPrepRunner:
         """
         logger.debug("Getting the alignment of the protein and ligand to the system")
 
-        # translate the cog of protein to the origin
-        #
-        u_prot = mda.Universe(self._protein_input)
+        u_prot = _load_structure(self._protein_input)
 
-        u_sys = mda.Universe(self._system_input_pdb, format="XPDB")
-        cog_prot = u_sys.select_atoms("protein and name CA C N O").center_of_geometry()
-        u_sys.atoms.positions -= cog_prot
+        u_sys = _load_structure(self._system_input_pdb)
 
         # get translation-rotation matrix
         mobile = u_prot.select_atoms(self.protein_align).select_atoms(
@@ -934,24 +1006,27 @@ class _SystemPrepRunner:
                 "set `protein_align` to a selection string that has the same number of atoms in both files"
                 "when running `create_system`."
             )
+        if not mobile.n_atoms:
+            raise ValueError(f"Alignment selection {self.protein_align!r} matched no C-alpha atoms.")
         mobile_com = mobile.center(weights=None)
         ref_com = ref.center(weights=None)
         mobile_coord = mobile.positions - mobile_com
         ref_coord = ref.positions - ref_com
 
-        _ = align._fit_to(
-            mobile_coordinates=mobile_coord,
-            ref_coordinates=ref_coord,
-            mobile_atoms=u_prot.atoms,
-            mobile_com=mobile_com,
-            ref_com=ref_com,
-        )
+        rotation, _ = align.rotation_matrix(mobile_coord, ref_coord)
+        if not np.isfinite(rotation).all():
+            raise ValueError("Protein alignment did not yield a finite rotation.")
+        u_prot.atoms.positions = _apply_rotation(
+            u_prot.atoms.positions - mobile_com, rotation
+        ) + ref_com
 
-        cog_prot = u_prot.select_atoms("protein and name CA C N O").center_of_geometry()
-        u_prot.atoms.positions -= cog_prot
+        # Center the entire complex in the fitted protein frame, including solvent.
+        center = u_prot.select_atoms("protein and name CA C N O").center_of_geometry()
+        u_prot.atoms.positions -= center
+        u_sys.atoms.positions -= center
 
         self.box_rotation_matrix = np.eye(3)
-        if self._system_topology is None:
+        if self._system_topology is None and not self._system_coordinate and not self.membrane_simulation:
             protein_atoms = u_prot.select_atoms("protein and not resname NMA ACE")
             if protein_atoms.n_atoms >= 2:
                 rotation_matrix, score_before, score_after = _find_min_xy_box_rotation(
@@ -971,11 +1046,11 @@ class _SystemPrepRunner:
                         f"(z span {score_before[1]:.2f} -> {score_after[1]:.2f} A)."
                     )
 
-        final_ref = u_prot.select_atoms(self.protein_align).select_atoms(
-            "name CA and not resname NMA ACE"
-        )
-        final_ref_com = final_ref.center(weights=None)
-        final_ref_coord = final_ref.positions - final_ref_com
+        # Reuse this exact affine transform for ligand coordinates. Refitting
+        # the C-alphas loses rotations about a collinear alignment selection.
+        self.alignment_rotation = self.box_rotation_matrix @ rotation
+        translation = ref_com - center - _apply_rotation(mobile_com, rotation)
+        self.alignment_translation = _apply_rotation(translation, self.box_rotation_matrix)
 
         protein_aligned_path = self.ligands_folder / "protein_aligned.pdb"
         system_aligned_path = self.ligands_folder / "system_aligned.pdb"
@@ -995,12 +1070,6 @@ class _SystemPrepRunner:
         self._protein_aligned_pdb = str(protein_aligned_path)
         self._system_aligned_pdb = str(system_aligned_path)
 
-        # store these for ligand alignment
-        self.mobile_com = mobile_com
-        self.mobile_coord = mobile_coord
-        self.ref_com = final_ref_com
-        self.ref_coord = final_ref_coord
-
     def _process_system(self):
         """
         Generate the protein, reference, and lipid (if applicable) files.
@@ -1015,7 +1084,7 @@ class _SystemPrepRunner:
             raise RuntimeError("Alignment not computed. Call _get_alignment() first.")
 
         u_prot = mda.Universe(self._protein_aligned_pdb)
-        u_sys = mda.Universe(self._system_aligned_pdb, format="XPDB")
+        u_sys = _load_structure(self._system_aligned_pdb)
         try:
             u_sys.atoms.chainIDs
         except AttributeError:
@@ -1219,12 +1288,11 @@ class _SystemPrepRunner:
         """
         Apply the stored rigid-body transform to bring a ligand into system frame.
         """
-        _ = align._fit_to(
-            mobile_coordinates=self.mobile_coord,
-            ref_coordinates=self.ref_coord,
-            mobile_atoms=mobile_atoms,
-            mobile_com=self.mobile_com,
-            ref_com=self.ref_com,
+        if self.alignment_rotation is None or self.alignment_translation is None:
+            raise RuntimeError("Alignment not computed. Call _get_alignment() first.")
+        mobile_atoms.positions = (
+            _apply_rotation(mobile_atoms.positions, self.alignment_rotation)
+            + self.alignment_translation
         )
 
     def _prepare_all_ligands(self):
@@ -1326,58 +1394,25 @@ class _SystemPrepRunner:
         dssp_result = self._run_input_protein_dssp()
 
         # Box dimensions
-        if self.membrane_simulation or self._system_topology is not None:
-            u_sys = mda.Universe(self._system_topology, format="XPDB")
+        if self.membrane_simulation or self._system_topology or self._system_coordinate:
+            u_sys = _load_structure(self._system_topology or self._protein_input)
             if self._system_coordinate:
-                with open(self._system_coordinate) as f:
-                    lines = f.readlines()
-                    box = np.array([float(x) for x in lines[-1].split()])
-                self.system_dimensions = box
-                u_sys.load_new(self._system_coordinate, format="INPCRD")
+                _load_restart_coordinates(u_sys, self._system_coordinate)
+            if u_sys.dimensions is not None:
+                self.system_dimensions = u_sys.dimensions.copy()
+            elif self.membrane_simulation:
+                raise ValueError("No box dimensions found in system inputs for a membrane system.")
             else:
-                try:
-                    self.system_dimensions = u_sys.dimensions[:3]
-                except TypeError:
-                    if self.membrane_simulation:
-                        raise ValueError(
-                            "No box dimensions found in system_topology; required for membrane systems."
-                        )
-                    protein = u_sys.select_atoms("protein")
-                    padding = 10.0
-                    box_x = (
-                        protein.positions[:, 0].max()
-                        - protein.positions[:, 0].min()
-                        + 2 * padding
-                    )
-                    box_y = (
-                        protein.positions[:, 1].max()
-                        - protein.positions[:, 1].min()
-                        + 2 * padding
-                    )
-                    box_z = (
-                        protein.positions[:, 2].max()
-                        - protein.positions[:, 2].min()
-                        + 2 * padding
-                    )
-                    self.system_dimensions = np.array([box_x, box_y, box_z])
-                    logger.warning(
-                        "No box dimensions in system_topology. Using default 10 Å padding around protein. "
-                        f"Box dimensions: {self.system_dimensions}"
-                    )
+                protein = u_sys.select_atoms("protein")
+                self.system_dimensions = np.ptp(protein.positions, axis=0) + 20.0
+                logger.warning(
+                    "No box dimensions in system inputs. Using 10 Å padding around protein: {}",
+                    self.system_dimensions,
+                )
             u_sys.atoms.write(f"{self.ligands_folder}/system_input.pdb")
             self._system_input_pdb = f"{self.ligands_folder}/system_input.pdb"
         else:
             self._system_input_pdb = self._protein_input
-        if (
-            self.membrane_simulation
-            and (u_sys.atoms.dimensions is None or not u_sys.atoms.dimensions.any())
-            and self._system_coordinate is None
-        ):
-            raise ValueError(
-                "No box dimensions found in system_topology or system_coordinate when lipid system is on."
-            )
-
-
         # membrane remapping (if any)
         if self.membrane_simulation:
             self._prepare_membrane()

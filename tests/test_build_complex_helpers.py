@@ -1123,3 +1123,46 @@ def test_ligand_residue_for_boresch_guard_allows_empty_ligand_resid(
     assert residue is not None
     assert residue.resname == "LIG"
     assert int(residue.resid) == 12
+
+
+def test_receptor_anchor_renumbering_preserves_prepared_chain_identity(tmp_path):
+    import pandas as pd
+
+    reference = tmp_path / "reference.pdb"
+    reference.write_text(
+        "ATOM      1  CA  ALA A  10       0.000   0.000   0.000  1.00  0.00           C\n"
+        "ATOM      2  CA  ALA B  10      12.000   0.000   0.000  1.00  0.00           C\nEND\n"
+    )
+    renum = pd.DataFrame({
+        "old_resid": [10, 10, 20],
+        "old_chain": ["A", "B", "B"],
+        "new_resid": [1, 2, 3],
+        "old_resname": ["ALA", "ALA", "ILE"],
+    })
+    manifest = tmp_path / "manifest.json"
+    kwargs = dict(reference_path=reference, manifest_path=manifest)
+    assert build_complex_mod._map_receptor_anchors(["20@N"], renum, **kwargs) == [(4, "N")]
+    assert build_complex_mod._map_receptor_anchors(["20@CD"], renum, **kwargs) == [(4, "CD1")]
+    with pytest.raises(ValueError, match="2 matches"):
+        build_complex_mod._map_receptor_anchors([":10@CA"], renum, **kwargs)
+    manifest.write_text(json.dumps({"anchor_atom_selections": ["chainID B and resid 10 and name CA"]}))
+    assert build_complex_mod._map_receptor_anchors([":10@CA"], renum, **kwargs) == [(3, "CA")]
+
+
+def test_map_anchors_with_repeated_chain_resid_and_insertion_code(tmp_path):
+    import pandas as pd
+
+    reference = tmp_path / "reference.pdb"
+    reference.write_text(
+        "ATOM      1  CA  GLY A  10       0.000   0.000   0.000  1.00  0.00           C\n"
+        "ATOM      2  CA  ALA A  10A      3.800   0.000   0.000  1.00  0.00           C\nEND\n"
+    )
+    renum = pd.DataFrame({
+        "old_resid": [10, 10], "old_chain": ["A", "A"],
+        "new_resid": [1, 2], "old_resname": ["GLY", "ALA"],
+    })
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"anchor_atom_selections": ["resid 10A and name CA"]}))
+    assert build_complex_mod._map_receptor_anchors(
+        [":10@CA"], renum, reference_path=reference, manifest_path=manifest,
+    ) == [(3, "CA")]
