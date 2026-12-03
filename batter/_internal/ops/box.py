@@ -3740,6 +3740,11 @@ def create_box(ctx: BuildContext) -> None:
     if comp in _FE_NONWATER_VAC_COMPONENTS:
         vac, other_parts_pmd, combined = _split_structure_nonwater_then_water(combined)
 
+    from batter.systemprep.receptor import preparation_artifacts, validate_amber_receptor
+    native = preparation_artifacts(ctx.system_root)
+    if native is not None:
+        validate_amber_receptor(combined, *native, require_structural_water=(comp == "q"))
+
     combined.save(str(window_dir / "full.prmtop"), overwrite=True)
     combined.save(str(window_dir / "full.inpcrd"), overwrite=True)
     combined.save(str(window_dir / "full.pdb"), overwrite=True)

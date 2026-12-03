@@ -2960,6 +2960,9 @@ def build_complex(ctx: BuildContext, *, infe: bool = False) -> bool:
     # Copy baseline build templates
     shutil.copytree(build_files_orig, build_dir, dirs_exist_ok=True)
 
+    from batter.systemprep.receptor import preparation_artifacts
+    native_receptor = preparation_artifacts(ctx.system_root) is not None
+
     # Bring the input ligand + reference files
     all_ligand_folder = ctx.system_root / "all-ligands"
     docked_system_pdb = resolve_docked_system_pdb(ctx.system_root, system_name)
@@ -2992,6 +2995,12 @@ def build_complex(ctx: BuildContext, *, infe: bool = False) -> bool:
         other_mol_vmd = " ".join(other_mol) if other_mol else "XXX"
         lipid_mol_vmd = " ".join(lipid_mol) if lipid_mol else "XXX"
         for line in fin:
+            if native_receptor and line.startswith("set wat "):
+                fout.write('set wat [atomselect 0 "water"]\n')
+                continue
+            if native_receptor and line.startswith("set ion "):
+                fout.write('set ion [atomselect 0 "resname \'Na+\' \'Cl-\' \'K+\'"]\n')
+                continue
             if "lig" not in line:
                 fout.write(
                     line.replace("SHLL", f"{solv_shell:4.2f}")
@@ -3014,6 +3023,7 @@ def build_complex(ctx: BuildContext, *, infe: bool = False) -> bool:
             solv_shell=float(solv_shell),
             other_mol=other_mol,
             lipid_mol=lipid_mol,
+            keep_all_waters=native_receptor,
         )
     # Protein PDB cleanup with pdb4amber
     shutil.copy2(build_dir / "protein.pdb", build_dir / "protein_vmd.pdb")

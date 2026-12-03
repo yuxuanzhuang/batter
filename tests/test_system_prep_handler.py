@@ -148,10 +148,10 @@ def _make_ligand_pdb_at(path: Path, x: float) -> None:
     )
 
 
-def _make_diagonal_protein_pdb(path: Path) -> None:
+def _make_diagonal_protein_pdb(path: Path, spacing: float = 4.0) -> None:
     lines: list[str] = []
     serial = 1
-    for resid, center in enumerate((0.0, 4.0, 8.0), start=1):
+    for resid, center in enumerate((0.0, spacing, 2 * spacing), start=1):
         x = center
         y = center
         z = 0.0
@@ -1010,7 +1010,7 @@ def _run_process_system_with_fragmented_protein(
     return runner, warnings
 
 
-def test_process_system_splits_protein_on_resid_gap(monkeypatch, tmp_path: Path) -> None:
+def test_process_system_keeps_geometrically_connected_author_numbering_gap(monkeypatch, tmp_path: Path) -> None:
     runner, warnings = _run_process_system_with_fragmented_protein(
         tmp_path,
         monkeypatch,
@@ -1022,8 +1022,8 @@ def test_process_system_splits_protein_on_resid_gap(monkeypatch, tmp_path: Path)
     residues = reference.select_atoms("protein").residues
 
     assert [int(residue.resid) for residue in residues] == [1, 3]
-    assert [residue.atoms.chainIDs[0] for residue in residues] == ["A", "B"]
-    assert any("resid discontinuity (1 -> 3)" in warning for warning in warnings)
+    assert [residue.atoms.chainIDs[0] for residue in residues] == ["A", "A"]
+    assert not any("resid discontinuity (1 -> 3)" in warning for warning in warnings)
 
 
 def test_process_system_splits_protein_on_long_ca_distance(
@@ -1161,7 +1161,7 @@ def test_restart_coordinates_use_only_the_cell_record(tmp_path, has_velocities, 
 
 def test_preparation_keeps_an_inserted_residue_in_its_peptide(tmp_path):
     pdb = tmp_path / "insertion.pdb"
-    _make_diagonal_protein_pdb(pdb)
+    _make_diagonal_protein_pdb(pdb, spacing=2.3)  # 1.33 Å C–N bonds
     lines = []
     for line in pdb.read_text().splitlines(keepends=True):
         if line.startswith("ATOM"):
@@ -1205,3 +1205,47 @@ def test_detects_lipid_overlap_across_box_faces(tmp_path):
     assert report["closest_distance_angstrom"] == pytest.approx(0.2, abs=1e-5)
     assert {a["index_1based"] for a in report["closest_pair"]} == {1, 3}
     assert system_prep_mod._membrane_lipid_contacts(u.atoms[:2])["pair_count"] == 0
+
+def test_aligned_receptor_preserves_explicit_ter_across_nearby_peptide_atoms(tmp_path):
+    source = tmp_path / "source.pdb"
+    _make_fragmented_protein_pdb(source, second_resid=2, second_ca_x=3.5)
+    lines = source.read_text().splitlines(keepends=True)
+    lines.insert(4, "TER\n")
+    source.write_text("".join(lines))
+    aligned = tmp_path / "aligned.pdb"
+    system_prep_mod._write_pdb_with_normalized_protein_segids(mda.Universe(str(source)), aligned)
+    u = mda.Universe(str(aligned))
+    pieces, warnings = system_prep_mod._split_residues_on_breaks(u.residues, segid="A", chain_id="A")
+    assert len(pieces) == 2 and "explicit chain terminus" in warnings[0]
+
+
+def test_broken_peptide_link_even_when_alpha_carbons_are_close(tmp_path):
+    source = tmp_path / "source.pdb"
+    _make_fragmented_protein_pdb(source, second_resid=2, second_ca_x=6.0)
+    u = mda.Universe(str(source))
+    pieces, warnings = system_prep_mod._split_residues_on_breaks(u.residues, segid="A", chain_id="A")
+    assert len(pieces) == 2 and "peptide C–N distance" in warnings[0]
+
+
+def test_native_preparation_keeps_structural_waters_and_rejects_unparameterized_cofactor(tmp_path):
+    runner = _SystemPrepRunner(SimSystem(name="SYS", root=tmp_path / "run"), tmp_path)
+    runner._system_name = "SYS"
+    runner.native_receptor_preparation = True
+    runner.ligands_folder.mkdir(parents=True)
+    receptor = runner.ligands_folder / "protein_aligned.pdb"
+    system_pdb = runner.ligands_folder / "system_aligned.pdb"
+    _make_protein_pdb(receptor)
+    protein_text = receptor.read_text().split("TER\n")[0]
+    # One crystallographic water exceeds the former 15 Å shell; another also
+    # occurs in the input system and should survive exactly once.
+    source = protein_text + "TER\n" + _atom_line(9,"O","HOH","W",7,35.,0.,0.,"O") + _atom_line(10,"O","HOH","W",8,0.,4.,0.,"O")
+    receptor.write_text(source+"TER\nEND\n")
+    system_pdb.write_text(source+"TER\nEND\n")
+    runner._protein_aligned_pdb, runner._system_aligned_pdb = str(receptor),str(system_pdb)
+    runner._process_system()
+    docked=mda.Universe(str(docked_system_pdb_path(runner.output_dir)))
+    positions=docked.select_atoms("water and name O").positions
+    np.testing.assert_allclose(positions,[[35.,0.,0.],[0.,4.,0.]])
+    receptor.write_text(source+_atom_line(11,"ZN","ZN","X",9,0.,9.,0.,"Zn")+"END\n")
+    with pytest.raises(ValueError,match="ZN X:9"):
+        runner._process_system()

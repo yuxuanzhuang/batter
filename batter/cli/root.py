@@ -66,3 +66,21 @@ def diff_headers_cmd(dest: Path | None) -> None:
             click.echo("No differences.")
             continue
         click.echo(diff)
+
+
+@cli.command("prepare-receptor")
+@click.argument("source", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option("--out", "output_dir", type=click.Path(file_okay=False, path_type=Path), required=True)
+@click.option("--config", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+def prepare_receptor_cmd(source: Path, output_dir: Path, config: Path | None) -> None:
+    """Prepare a receptor PDB and record its atom map and chemical decisions."""
+    import yaml
+    from batter.config.receptor import ReceptorPrepConfig
+    from batter.systemprep.receptor import prepare_receptor
+
+    try:
+        settings = ReceptorPrepConfig.model_validate((yaml.safe_load(config.read_text()) or {}) if config else {})
+        path = prepare_receptor(source, output_dir, settings)
+    except (ValueError, OSError, RuntimeError, yaml.YAMLError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(path)
