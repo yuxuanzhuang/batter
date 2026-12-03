@@ -97,7 +97,7 @@ near-planar receptor-ligand frames.
 Ion guard path
 --------------
 
-``fe_sim.ion_guard`` defaults to ``"yes"`` and is resolved onto
+``fe_sim.ion_guard`` defaults to ``"no"`` and is resolved onto
 ``SimulationConfig.ion_guard``. The FE restraint writers for ABFE ``z`` and RBFE
 ``x`` components call ``_append_ion_guard_restraints`` after the normal
 ``disang.rest`` terms are written.

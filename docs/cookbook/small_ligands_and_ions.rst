@@ -105,13 +105,12 @@ Use more than endpoint lambdas for ion decoupling. A schedule such as
 ``[0.0, 1.0]`` is usually inadequate for charged ion transformations and can
 produce effectively zero MBAR overlap even when the simulation completes.
 
-``fe_sim.ion_guard`` is enabled by default for FE window generation. It writes
-``#Ion_Guard`` flat-bottom lower-wall restraints in ``fe/z/*/disang.rest`` for
-ABFE and ``fe/x/*/disang.rest`` for RBFE/RBFE-SEPTOP, keeping configured bulk
-ions at least 10 Å from the binding-site ligand reference atom. This guard is
-not applied to top-level equilibration. Disable it with
-``fe_sim.ion_guard: no`` only when those ion-ligand close approaches are expected
-for the system being modeled.
+New SDR and SepTop calculations leave bulk ions free. To reproduce a run
+that used the historical ion exclusion restraint (离子排斥约束), specify
+``fe_sim.ion_guard: "yes"``. Each ``#Ion_Guard`` entry in the sampled
+``disang.rest`` keeps one bulk ion at least 10 Å from the binding-site
+ligand reference atom. This can change binding-site ion occupancy
+(结合位点离子占有率).
 
 .. code-block:: yaml
 

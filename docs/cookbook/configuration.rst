@@ -250,13 +250,12 @@ bulk solvent above the membrane even if the YAML specifies a smaller buffer.
 FE ion guard
 ------------
 
-``fe_sim.ion_guard`` defaults to ``"yes"`` for ABFE, RBFE, and RBFE-SEPTOP FE
-windows. When enabled, BATTER appends ``#Ion_Guard`` lower-wall distance
-restraints to ``disang.rest`` for ``z`` and ``x`` components. Each configured
-bulk ion (from ``create.cation`` / ``create.anion``) is restrained from coming
-within 10 Å of the ligand reference atom in the binding site. Set
-``fe_sim.ion_guard: no`` to disable this
-FE-stage guard; equilibration restraints are unchanged.
+Bulk ions (体相离子) sample freely in new SDR and SepTop windows. Set
+``fe_sim.ion_guard: "yes"`` to reproduce the historical exclusion restraint
+(离子排斥约束). It adds a tagged ``#Ion_Guard`` lower wall at 10 Å
+between each configured bulk ion and the binding-site ligand reference atom
+in ``z`` and ``x``. This changes the ionic ensemble (离子系综). Use the
+same setting in all windows of a calculation and when extending an older run.
 
 HMR and MC-water options
 ------------------------

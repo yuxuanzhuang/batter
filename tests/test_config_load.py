@@ -644,9 +644,9 @@ def test_simulation_config_mcwat_fe_defaults_to_yes() -> None:
     assert FESimArgs().mcwat_fe == "yes"
 
 
-def test_simulation_config_ion_guard_defaults_to_yes() -> None:
+def test_simulation_config_ion_guard_defaults_to_no() -> None:
     cfg = SimulationConfig(**base_sim_kwargs())
-    assert cfg.ion_guard == "yes"
+    assert cfg.ion_guard == FESimArgs().ion_guard == "no"
 
 
 def test_default_ion_conc_is_50_mm(tmp_path: Path) -> None:
@@ -662,18 +662,18 @@ def test_default_ion_conc_is_50_mm(tmp_path: Path) -> None:
     assert section_cfg.ion_def[2] == pytest.approx(0.05)
 
 
-def test_ion_guard_from_sections_can_be_disabled(tmp_path: Path) -> None:
+def test_ion_guard_from_sections_can_be_enabled(tmp_path: Path) -> None:
     create = _minimal_create(tmp_path)
     fe_args = FESimArgs(
         lambdas=[0.0, 1.0],
         eq_steps=100,
         n_steps={"z": 300_000},
-        ion_guard=False,
+        ion_guard=True,
     )
 
     cfg = SimulationConfig.from_sections(create, fe_args, protocol="abfe")
 
-    assert cfg.ion_guard == "no"
+    assert cfg.ion_guard == "yes"
 
 
 def test_component_lambdas_override_and_default() -> None:

@@ -549,7 +549,7 @@ class FESimArgs(BaseModel):
         description="Ligand COM restraint spring constant (kcal/mol/Å^2).",
     )
     ion_guard: Literal["yes", "no"] = Field(
-        "yes",
+        "no",
         description=(
             "Add FE-stage ion guard flat-bottom restraints that keep configured "
             "bulk ions at least 10 Å from the binding-site ligand reference atom."

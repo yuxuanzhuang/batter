@@ -1173,7 +1173,7 @@ def _append_colvar_rst_blocks(cv_file: Path, disang_file: Path) -> None:
 
 
 def _ion_guard_is_enabled(ctx: BuildContext) -> bool:
-    value = getattr(ctx.sim, "ion_guard", "yes")
+    value = getattr(ctx.sim, "ion_guard", "no")
     if isinstance(value, bool):
         return value
     if isinstance(value, (int, float)):
@@ -1229,17 +1229,15 @@ def _ion_guard_indices_from_scmask(ctx: BuildContext) -> tuple[list[int], list[i
         data,
         ("scmk1_cc_site_indices", "scmk2_cc_site_indices"),
     )
-    solvent_idx = _first_int_from_keys(
-        data,
-        ("scmk1_cc_solvent_indices", "scmk2_cc_solvent_indices"),
-    )
-
     reference_indices = [site_idx] if site_idx is not None else []
-    exclude_indices: list[int] = []
-    for idx in (site_idx, solvent_idx):
-        if idx is not None and idx not in exclude_indices:
-            exclude_indices.append(idx)
-    return reference_indices, exclude_indices
+    # Each endpoint region contains one bound and one bulk copy. Exclude
+    # both regions, including monatomic ligands whose names match bath ions.
+    exclude_indices = set()
+    for region in (1, 2):
+        for role in ("all", "cc_site", "cc_solvent"):
+            for atom in data.get(f"scmk{region}_{role}_indices", ()):
+                exclude_indices.add(int(atom))
+    return reference_indices, sorted(exclude_indices)
 
 
 def _first_ligand_heavy_atom_indices(
@@ -4153,12 +4151,11 @@ def _build_restraints_x(builder, ctx: BuildContext) -> None:
     rest = ctx.sim.rest  # [rdhf, rdsf, ldf, laf, ldhf, rcom, lcom]
     rdhf, rdsf, ldf, laf, ldhf, rcom, lcom = rest
 
-    hvy_h, _ = _collect_calpha_and_lig(
-        vac_pdb,
-        lig_res,
-        1,
-        system_root=getattr(ctx, "system_root", None),
+    protein_group = select_protein_com_atoms(
+        mda.Universe(str(vac_pdb)), system_root=getattr(ctx, "system_root", None),
+        max_atoms=PROTEIN_COM_MAX_ATOMS,
     )
+    hvy_h = (protein_group.indices + 1).astype(str).tolist()
 
     # cv.in
     cv_in = windows_dir / "cv.in"
