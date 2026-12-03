@@ -11,6 +11,8 @@ dependencies:
   # rocklinc still imports pkg_resources, which setuptools 81+ removed.
   - setuptools <81
   - ambertools >=23.6
+  - plumed
+  - propka
   - openbabel
   - numpy >=1.26,<2
   - pandas >=2.2,!=2.3.3,<3

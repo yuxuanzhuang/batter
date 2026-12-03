@@ -42,7 +42,11 @@ first simulation submission. For a bound receptor, replace the apo entry with
 poses. Specify ``lipids`` to apply the same recipe to both leaflets, or use the
 two leaflet settings above. Values are relative mole ratios (摩尔比).
 ``orientation: ppm`` and ``orientation: memembed`` request a computed orientation.
-Padding is in ångströms. The Amber box stage applies the configured water and ion
+Padding is in ångströms. For crowded starting structures,
+``area_per_lipid_scale`` multiplies the initial area per lipid (单脂初始面积)
+used by AmberTools to estimate the number of lipids. The default is 1.0.
+A larger value packs fewer lipids in a box of the same size. Compare the
+realized leaflet counts and monitor area per lipid during pressure equilibration. The Amber box stage applies the configured water and ion
 model to produce the simulation topology (模拟拓扑).
 
 The execution's ``all-ligands/membrane-build/membrane.json`` records the packing
