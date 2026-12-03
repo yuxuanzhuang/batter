@@ -35,6 +35,7 @@ import matplotlib.pyplot as plt
 
 from batter.utils import run_with_log, cpptraj
 from batter.utils.sdr import validate_sampled_x_masks
+from batter.utils.receptor_com import common_receptor_com, sampled_receptor_com
 from batter.utils.amber_controls import (
     amber_positional_controls, coion_reference_observation, compare_coion_references,
     legacy_seed_has_preparation_restraints,
@@ -42,6 +43,7 @@ from batter.utils.amber_controls import (
 from batter.config.defaults import DEFAULT_N_BOOTSTRAPS
 from batter.analysis.utils import exclude_outliers
 
+BINDING_RECEPTOR_COMPONENTS = {"e", "v", "z", "o", "x"}
 MIN_BOOTSTRAP_SAMPLES_PER_WINDOW = 10
 MIN_EQUILIBRATION_SAMPLES_PER_WINDOW = 10
 MIN_GLOBAL_EQUILIBRATION_POINTS = 10
@@ -339,6 +341,7 @@ class FEAnalysisBase(ABC):
             "coion_reference_evidence",
             "x_sampled_masks",
             "ion_guard_evidence",
+            "receptor_com_evidence",
         ):
             if key in self.results:
                 payload[key] = self.results[key]
@@ -729,7 +732,7 @@ class MBARAnalysis(FEAnalysisBase):
 
     def _cache_settings(self) -> dict:
         return {
-            "parser_version": 5,
+            "parser_version": 6,
             "analyzer": type(self).__name__,
             "component": self.component,
             "windows": list(self.windows),
@@ -907,6 +910,14 @@ class MBARAnalysis(FEAnalysisBase):
                 for df in cached
             ):
                 df_list = cached
+                if self.component in BINDING_RECEPTOR_COMPONENTS:
+                    for i, frame in zip(self.windows, cached):
+                        records = []
+                        for name, previous in frame.attrs.get("receptor_com_observations", ()):
+                            path = Path(self.comp_folder) / f"{self.component}{i:02d}" / Path(name).name
+                            observed = sampled_receptor_com(path) if path.is_file() else previous
+                            records.append((str(path), observed))
+                        frame.attrs["receptor_com_observations"] = records
                 if self.component in {"z", "x"}:
                     for i, frame in zip(self.windows, cached):
                         observations = []
@@ -956,6 +967,10 @@ class MBARAnalysis(FEAnalysisBase):
             self.results["coion_reference_evidence"] = evidence
             if evidence["unverified"]:
                 logger.warning("Unverified co-ion reference coordinates for {}.", evidence["unverified"])
+        if self.component in BINDING_RECEPTOR_COMPONENTS:
+            self.results["receptor_com_evidence"] = common_receptor_com(
+                item for frame in df_list for item in frame.attrs.get("receptor_com_observations", ())
+            )
         if self.component in {"z", "x"}:
             observations = [record for frame in df_list for record in frame.attrs.get("ion_guard_observations", ())]
             self.results["ion_guard_evidence"] = _check_ion_guard_observations(observations)
@@ -970,6 +985,7 @@ class MBARAnalysis(FEAnalysisBase):
         # requires identical attributes to compute forward/backward convergence.
         for frame in self._data_list:
             frame.attrs.pop("ion_guard_observations", None)
+            frame.attrs.pop("receptor_com_observations", None)
             frame.attrs.pop("x_sampled_masks", None)
         self._u_df = pd.concat(self._data_list)
         self.timeseries = [df.index.get_level_values("time").values for df in self._data_list]
@@ -1154,6 +1170,7 @@ class MBARAnalysis(FEAnalysisBase):
         coion_observations = []
         x_mask_checks = {}
         ion_guard_observations = []
+        receptor_com_observations = []
         origin = None
         with SilenceAlchemlybOnly():
             for fn in mdouts:
@@ -1174,6 +1191,8 @@ class MBARAnalysis(FEAnalysisBase):
                         origin, _ = _amber_segment_clock(Path(fn))
                     cutoff = (origin or 0.0) + analysis_start_step * dt
                     contributes = not analysis_start_step or np.any(MBARAnalysis._time_values(df_part) > cutoff)
+                    if component in BINDING_RECEPTOR_COMPONENTS and contributes:
+                        receptor_com_observations.append((fn, sampled_receptor_com(Path(fn))))
                     if component in {"z", "x"} and contributes:
                         ion_guard_observations.append((fn, _ion_guard_observation(Path(fn))))
                     if component == "x" and contributes:
@@ -1229,6 +1248,8 @@ class MBARAnalysis(FEAnalysisBase):
         # ref = df.iloc[:, win_i]
         # df = df.subtract(ref, axis=0)
 
+        if receptor_com_observations:
+            df.attrs["receptor_com_observations"] = receptor_com_observations
         if ion_guard_observations:
             df.attrs["ion_guard_observations"] = ion_guard_observations
         if component == "x":
@@ -1957,6 +1978,7 @@ def analyze_lig_task(
     results_entries: List[str] = []
     LEN_FE_TIMESERIES = 10
     solvent_legs = {}
+    receptor_com_legs = {}
     rocklin_legs = {}
 
     fe_timeseries = {}
@@ -2104,6 +2126,17 @@ def analyze_lig_task(
                     solvent_legs[comp] = ana.results["dd_solvent_restraint_evidence"]
                     _combine_dd_solvent_evidence(solvent_legs.values())
                 ana.run_analysis()
+                if comp in BINDING_RECEPTOR_COMPONENTS and "receptor_com_evidence" in ana.results:
+                    receptor_com_legs[comp] = ana.results["receptor_com_evidence"]
+                    # Across legs the numbering can change with the topology.
+                    # Distinct restraint strengths or well geometry still prove
+                    # that the receptor ensembles do not close this binding cycle.
+                    signatures = {
+                        (r["force"], tuple(r.get("anchors", ())), r.get("implementation"))
+                        for e in receptor_com_legs.values() if (r := e.get("restraint")) is not None
+                    }
+                    if len(signatures) > 1:
+                        raise ValueError(f"Different receptor COM Hamiltonians across binding legs {list(receptor_com_legs)}.")
                 ana.plot_convergence(
                     save_path=f"{lig_path}/Results/{comp}_convergence.png",
                     title=f"Convergence for {comp} {mol}",
@@ -2240,6 +2273,7 @@ def analyze_lig_task(
                 "backward_fe_std": fe_ts_backward_err.tolist(),
                 "components": component_timeseries,
                 "external_restraints": restraint_provenance,
+                **({"receptor_com": receptor_com_legs} if receptor_com_legs else {}),
                 **({"rocklin": rocklin_legs} if rocklin_legs else {}),
                 **({"dd_solvent_restraint_evidence": solvent_legs} if solvent_legs else {}),
             }),

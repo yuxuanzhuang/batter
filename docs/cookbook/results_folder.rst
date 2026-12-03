@@ -374,3 +374,13 @@ After a reanalysis rejects incompatible inputs, BATTER retains earlier aggregate
 outputs and the rejection reason in a directory under ``fe/analysis_history/``.
 The current analysis and portable export (可移植导出) then require a successful
 new estimate.
+
+For receptor center-of-mass (COM，受体质心) restraints, the binding-leg JSON
+records the number of production segments with readable evidence together
+with the common force, anchor distances and one-based receptor atom numbers.
+Historical NFE runs may echo the actual COM group in each production mdout.
+Modern Amber NMR restraints (核磁共振约束) carry these terms in the production
+DISANG file. A matching Amber restraint count checks that file's inventory.
+Recovering an individual force after a DISANG file was edited in place requires
+the original production file. Distinct known springs, target distances or
+receptor groups within one leg invalidate the combined estimate.

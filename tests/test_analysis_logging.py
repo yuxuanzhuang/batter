@@ -1338,3 +1338,17 @@ def test_sampled_x_mask_mismatch_rejects_retained_segment(tmp_path, monkeypatch)
     monkeypatch.setattr(analysis_mod, "validate_sampled_x_masks", reject)
     with pytest.raises(ValueError, match="Incompatible sampled RBFE"):
         analysis_mod.MBARAnalysis._extract_all_for_window(0, str(tmp_path/"x"), "x", 298., 0, False)
+
+
+def test_mbar_rejects_mixed_receptor_com_ensembles(tmp_path, monkeypatch):
+    monkeypatch.setattr(analysis_mod, "extract_u_nk", _dd_test_samples)
+    for i, k in enumerate((0, 10)):
+        window = tmp_path / "z" / f"z0{i}"
+        out = _dd_solvent_output(window, 1, 0)
+        out.write_text("&cntrl\n nmropt=1,infe=0,\n/\nDISANG=disang.rest\n")
+        (window / "disang.rest").write_text(
+            f"&rst iat=-1,-1, igr1=1,0, igr2=3,7,0, r1=0,r2=0,r3=3,r4=999,rk2={k},rk3={k}, &end\n"
+        )
+    analysis = analysis_mod.MBARAnalysis(str(tmp_path), "z", [0, 1], 298., dt=.004, detect_equil=False, n_jobs=1)
+    with pytest.raises(ValueError, match="Different receptor COM Hamiltonians"):
+        analysis.get_mbar_data()
