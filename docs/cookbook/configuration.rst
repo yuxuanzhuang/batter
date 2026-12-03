@@ -334,7 +334,23 @@ binding is the bound charging correction minus the solvent charging
 correction. Each leg needs its own box, charges, water count and
 Poisson–Boltzmann calculation (泊松–玻尔兹曼计算). Membrane binding
 systems reject this option because the implementation assumes a bulk
-aqueous dielectric (体相水介电常数).
+aqueous dielectric (体相水介电常数). Of the water models selectable in
+BATTER input, the pinned correction engine supports TIP3P. For rectangular
+cells the calculation records the equivalent-volume cubic approximation
+(等体积立方盒近似).
+
+Check the ion counts and the final cell in each leg. The automatic solvent
+builder estimates salt pairs before solvation and applies a five-pair minimum
+when adding bulk salt. In small boxes, the resulting concentration can
+differ substantially from the request. For an aqueous box, a reproducible
+comparison uses the number of added salt pairs divided by Avogadro's number
+and the final volume in liters. In a membrane box, protein and lipid also
+occupy volume, so total cell volume alone cannot give the bulk-water molarity.
+
+Membrane preparation records inter-residue lipid heavy-atom contacts
+(脂质残基间重原子接触) within 1 Å using the periodic cell. Inspect
+``membrane.lipid_contacts`` in ``all-ligands/manifest.json`` when
+checking the input coordinates and restart cell before equilibration.
 
 ABFE bulk-ligand restraint
 --------------------------
