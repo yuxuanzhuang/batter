@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, cast
@@ -36,6 +37,9 @@ SLURM_FINAL_BAD = {
     "NODE_FAIL",
     "PREEMPTED",
     "OUT_OF_MEMORY",
+    "BOOT_FAIL",
+    "DEADLINE",
+    "REVOKED",
 }
 JOBID_RE = re.compile(r"Submitted batch job\s+(\d+)", re.I)
 DEPRECATED_DEFAULT_GPU_CONSTRAINT = '#SBATCH -C "GPU_GEN:AMP|GPU_GEN:PSC"'
@@ -44,6 +48,16 @@ SLURM_SUBMIT_RATE_LIMIT_PATTERNS = (
     "reached jobs per hour limit",
     "job violates accounting/qos policy",
     "job submit limit",
+)
+# Only an explicit rejection permits replay after sbatch has been invoked.
+SLURM_SUBMIT_REJECTIONS = SLURM_SUBMIT_RATE_LIMIT_PATTERNS + (
+    "invalid account",
+    "invalid partition",
+    "invalid qos",
+    "requested node configuration is not available",
+    "batch script is empty",
+    "does not look like a batch script",
+    "unrecognized option",
 )
 SHARED_FILESYSTEM_ERRNOS = {
     errno.EIO,
@@ -95,16 +109,33 @@ def _atomic_append_jsonl_unique(path: Path, rec: dict, unique_key: str = "workdi
 
 
 # ---- Helpers ----
+class _UncertainSubmission(RuntimeError):
+    """Slurm may have accepted a job for which there is no recorded ID."""
+
+
+@contextmanager
+def _job_lock(workdir: Path):
+    # JOBID itself is atomically replaced and cannot serve as the lock inode.
+    with (workdir / "JOBID.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 def _read_text(p: Path) -> Optional[str]:
-    """Return stripped file contents or ``None`` if the file is unreadable."""
+    """Read a job ID. Only a missing receipt permits an initial submission."""
     try:
-        return p.read_text().strip()
-    except OSError as exc:
-        if exc.errno in SHARED_FILESYSTEM_ERRNOS:
-            raise
+        job_id = p.read_text().strip()
+    except FileNotFoundError:
         return None
-    except Exception:
-        return None
+    if job_id == "SUBMITTING":
+        raise _UncertainSubmission(
+            f"Unconfirmed Slurm submission in {p.parent}. Check squeue and sacct, "
+            f"then restore the accepted numeric ID in {p}, or remove {p} if "
+            "submission was ruled out."
+        )
+    if not job_id.isdigit():
+        raise ValueError(f"Invalid Slurm job ID in {p}. Reconcile the job before resuming.")
+    return job_id
 
 
 def _write_text(p: Path, txt: str) -> None:
@@ -716,6 +747,8 @@ class SlurmJobManager:
             self.wait_for_slot()
             try:
                 return self._submit_once(spec)
+            except _UncertainSubmission:
+                raise
             except Exception as exc:
                 if isinstance(exc, OSError) and exc.errno in SHARED_FILESYSTEM_ERRNOS:
                     raise
@@ -793,8 +826,32 @@ class SlurmJobManager:
             return "0"
 
         logger.debug(f"[SLURM] sbatch: {' '.join(cmd)} (cwd={submit_cwd})")
-        proc = subprocess.run(cmd, cwd=submit_cwd, text=True, capture_output=True)
+        receipt = spec.jobid_path()
+        previous = _read_text(receipt)
+        # Persist intent before crossing the scheduler boundary. A manager crash
+        # or unparseable response must leave evidence for a resumed manager.
+        _write_text(receipt, "SUBMITTING\n")
+        try:
+            proc = subprocess.run(cmd, cwd=submit_cwd, text=True, capture_output=True)
+        except (FileNotFoundError, PermissionError):
+            # The launcher never executed, so the previous receipt is valid.
+            self._restore_jobid(receipt, previous)
+            raise
+        except Exception as exc:
+            raise _UncertainSubmission(
+                f"Lost sbatch response in {spec.workdir}. Reconcile {receipt} before resuming."
+            ) from exc
         if proc.returncode != 0:
+            diagnostic = (proc.stderr or proc.stdout).strip()
+            if proc.returncode < 0 or not any(
+                rejection in diagnostic.lower() for rejection in SLURM_SUBMIT_REJECTIONS
+            ):
+                raise _UncertainSubmission(
+                    f"sbatch exited with {proc.returncode} in {spec.workdir} "
+                    f"without a confirmed rejection ({diagnostic!r}). "
+                    f"Reconcile {receipt} before resuming."
+                )
+            self._restore_jobid(receipt, previous)
             raise RuntimeError(
                 f"sbatch returned {proc.returncode}; stdout={proc.stdout.strip()!r} "
                 f"stderr={proc.stderr.strip()!r}"
@@ -803,10 +860,20 @@ class SlurmJobManager:
         out = proc.stdout.strip()
         m = JOBID_RE.search(out)
         if not m:
-            raise RuntimeError(f"Could not parse sbatch output: {out}")
+            raise _UncertainSubmission(
+                f"Could not parse successful sbatch output {out!r} in {spec.workdir}. "
+                f"Reconcile {receipt} before resuming."
+            )
         jobid = m.group(1)
-
-        _write_text(spec.jobid_path(), f"{jobid}\n")
+        try:
+            self._filesystem_operation(
+                lambda: _write_text(receipt, f"{jobid}\n"),
+                context=f"recording accepted Slurm job {jobid} in {receipt}",
+            )
+        except (OSError, RuntimeError) as exc:
+            raise _UncertainSubmission(
+                f"Slurm accepted job {jobid}. Restore this ID in {receipt} before resuming."
+            ) from exc
         self._submitted_job_ids.add(jobid)
         self.n_active += 1
         logger.debug(
@@ -814,6 +881,20 @@ class SlurmJobManager:
             f"(active≈{self.n_active})"
         )
         return jobid
+
+    @staticmethod
+    def _restore_jobid(receipt: Path, previous: str | None) -> None:
+        if previous is None:
+            receipt.unlink()
+        else:
+            _write_text(receipt, f"{previous}\n")
+
+    def _submit_if_current(self, spec: SlurmJobSpec, expected_id: str | None) -> bool:
+        with _job_lock(spec.workdir):
+            if self._sentinel_done(spec)[0] or _read_text(spec.jobid_path()) != expected_id:
+                return False
+            self._submit(spec)
+            return True
 
     # ---------- status ----------
     def _sentinel_done(self, spec: SlurmJobSpec) -> Tuple[bool, Optional[str]]:
@@ -848,8 +929,7 @@ class SlurmJobManager:
         if self.dry_run:
             self.triggered = True
             return
-        # Submit unconditionally if no sentinel; wait_loop handles dedup & resub logic.
-        self._submit(spec)
+        self._submit_if_current(spec, None)
 
     # ---------- global wait ----------
     def wait_all(self) -> None:
@@ -905,22 +985,6 @@ class SlurmJobManager:
             if use_tqdm
             else specs
         )
-        for s in submit_iter:
-            try:
-                # do not resubmit here; just ensure it has a JOBID if needed
-                job_id = self._filesystem_operation(
-                    lambda: _read_text(s.jobid_path()),
-                    context=f"reading the job ID in {s.workdir}",
-                )
-                if not job_id:
-                    self._filesystem_operation(
-                        lambda: self.ensure_running(s),
-                        context=f"submitting the job in {s.workdir}",
-                    )
-            except Exception as e:
-                logger.error(f"[SLURM] submit failed for {s.workdir}: {e}")
-                raise
-
         pending: Dict[Path, SlurmJobSpec] = {}
         completed: set[Path] = set()
         failed_total = 0
@@ -943,7 +1007,7 @@ class SlurmJobManager:
             except Exception:
                 pass
 
-        for s in specs:
+        for s in submit_iter:
             done, status = self._filesystem_operation(
                 lambda: self._sentinel_done(s),
                 context=f"checking sentinels in {s.workdir}",
@@ -954,6 +1018,10 @@ class SlurmJobManager:
                     failed_total += 1
                     _log_failed_workdir(s.workdir, status)
             else:
+                self._filesystem_operation(
+                    lambda: self._submit_if_current(s, None),
+                    context=f"checking submission in {s.workdir}",
+                )
                 pending[s.workdir] = s
         retries: Dict[Path, int] = {s.workdir: self._retries.get(s.workdir, 0) for s in specs}
 
@@ -972,14 +1040,15 @@ class SlurmJobManager:
         )
         _set_progress_failed_colour()
 
+        missing_polls: dict[Path, int] = {}
         while pending:
             # build current jobid list
             wd_jobid: Dict[Path, str] = {}
             jobids: List[str] = []
             for wd, sp in pending.items():
                 jid = self._filesystem_operation(
-                    lambda: _read_text(sp.jobid_path()),
-                    context=f"reading the job ID in {sp.workdir}",
+                    lambda: None if self._sentinel_done(sp)[0] else _read_text(sp.jobid_path()),
+                    context=f"checking job status in {sp.workdir}",
                 )
                 if jid:
                     wd_jobid[wd] = jid
@@ -1014,11 +1083,29 @@ class SlurmJobManager:
                 jid = wd_jobid.get(wd)
                 state = state_for(wd)
 
-                if state in SLURM_OK_STATES:
+                # Queue and accounting queries can briefly return no rows after
+                # admission or during a controller outage. Only terminal states
+                # authorize another writer in this simulation directory.
+                if state in SLURM_OK_STATES or (
+                    jid in squeue_states
+                    and state not in SLURM_FINAL_BAD
+                    and state != "COMPLETED"
+                ):
+                    missing_polls.pop(wd, None)
                     running_cnt += 1
                     continue
+                if state not in SLURM_FINAL_BAD and state != "COMPLETED":
+                    missing_polls[wd] = missing_polls.get(wd, 0) + 1
+                    if missing_polls[wd] >= 3:
+                        raise RuntimeError(
+                            f"Slurm job {jid} in {wd} has no confirmed terminal "
+                            f"state after three polls (state={state!r}). Check "
+                            "squeue and sacct before resuming. JOBID retained."
+                        )
+                    continue
+                missing_polls.pop(wd, None)
 
-                # ended or missing => resubmit / fail-out
+                # confirmed terminal state => resubmit / fail-out
                 scheduler_interrupt_state = state in {"TIMEOUT", "PREEMPTED"}
                 completed_state = state == "COMPLETED"
                 resub_reason = state or "MISSING"
@@ -1036,10 +1123,13 @@ class SlurmJobManager:
                         f"[SLURM] {wd_label}: exceeded max_retries={self.max_retries} "
                         f"(state={resub_reason}); marking FAILED in {wd}"
                     )
-                    try:
-                        sp.failed_path().touch()
-                    except Exception:
-                        pass
+                    with _job_lock(wd):
+                        if _read_text(sp.jobid_path()) != jid or self._sentinel_done(sp)[0]:
+                            continue
+                        self._filesystem_operation(
+                            sp.failed_path().touch,
+                            context=f"recording job failure in {wd}",
+                        )
                     _log_failed_workdir(wd, "FAILED")
                     done_now[wd] = "FAILED"
                     continue
@@ -1065,11 +1155,11 @@ class SlurmJobManager:
 
                 time.sleep(self.resubmit_backoff_s)
                 try:
-                    self._filesystem_operation(
-                        lambda: self._submit(sp),
+                    submitted = self._filesystem_operation(
+                        lambda: self._submit_if_current(sp, jid),
                         context=f"resubmitting the job in {sp.workdir}",
                     )
-                    if not scheduler_interrupt_state and not completed_state:
+                    if submitted and not scheduler_interrupt_state and not completed_state:
                         retries[wd] = r + 1
                         self._retries[wd] = retries[wd]
                 except Exception as e:

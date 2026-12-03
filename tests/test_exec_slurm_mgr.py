@@ -1,4 +1,5 @@
 from pathlib import Path
+import errno
 import os
 import subprocess
 import sys
@@ -389,16 +390,11 @@ def test_wait_loop_warning_uses_expanded_workdir_label(monkeypatch, tmp_path: Pa
         max_retries=3,
     )
 
-    sentinel_calls = {"count": 0}
+    def fake_submit(_spec: SlurmJobSpec) -> str:
+        (workdir / "FINISHED").touch()
+        return "21949384"
 
-    def fake_sentinel_done(_spec: SlurmJobSpec):
-        sentinel_calls["count"] += 1
-        if sentinel_calls["count"] >= 3:
-            return True, "FINISHED"
-        return False, None
-
-    monkeypatch.setattr(manager, "_sentinel_done", fake_sentinel_done)
-    monkeypatch.setattr(manager, "_submit", lambda _spec: "21949384")
+    monkeypatch.setattr(manager, "_submit", fake_submit)
     monkeypatch.setattr("batter.exec.slurm_mgr._states_from_squeue", lambda _jobids: {})
     monkeypatch.setattr(
         "batter.exec.slurm_mgr._states_from_sacct",
@@ -436,21 +432,14 @@ def test_wait_loop_preempted_resubmits_without_retry_budget(
         max_retries=0,
     )
 
-    sentinel_calls = {"count": 0}
     submit_calls: list[Path] = []
-
-    def fake_sentinel_done(_spec: SlurmJobSpec):
-        sentinel_calls["count"] += 1
-        if sentinel_calls["count"] >= 3:
-            return True, "FINISHED"
-        return False, None
 
     def fake_submit(_spec: SlurmJobSpec) -> str:
         submit_calls.append(_spec.workdir)
         (workdir / "JOBID").write_text("21949384\n")
+        (workdir / "FINISHED").touch()
         return "21949384"
 
-    monkeypatch.setattr(manager, "_sentinel_done", fake_sentinel_done)
     monkeypatch.setattr(manager, "_submit", fake_submit)
     monkeypatch.setattr("batter.exec.slurm_mgr._states_from_squeue", lambda _jobids: {})
     monkeypatch.setattr(
@@ -555,7 +544,7 @@ def test_wait_loop_retries_transient_shared_filesystem_error(
     def flaky_sentinel(_spec: SlurmJobSpec):
         sentinel_calls["count"] += 1
         if sentinel_calls["count"] == 1:
-            raise BrokenPipeError(108, "Cannot send after transport endpoint shutdown")
+            raise BrokenPipeError(errno.ESHUTDOWN, "Cannot send after transport endpoint shutdown")
         return True, "FINISHED"
 
     monkeypatch.setattr(manager, "_sentinel_done", flaky_sentinel)
@@ -614,7 +603,7 @@ def test_wait_loop_reports_persistent_filesystem_error_outside_slurm(
         manager,
         "_sentinel_done",
         lambda _spec: (_ for _ in ()).throw(
-            BrokenPipeError(108, "Cannot send after transport endpoint shutdown")
+            BrokenPipeError(errno.ESHUTDOWN, "Cannot send after transport endpoint shutdown")
         ),
     )
     with pytest.raises(RuntimeError, match="cannot inspect or resubmit worker jobs"):
@@ -710,3 +699,129 @@ def test_wait_loop_failed_progress_is_red_and_logs_failed_folder(
     assert "[SLURM] folder failed:" in joined
     assert str(failed_dir) in joined
     assert "BAD/fe/z/z-1" in joined
+
+
+def test_missing_scheduler_observations_preserve_job(tmp_path, monkeypatch):
+    (tmp_path / "JOBID").write_text("42\n")
+    mgr = SlurmJobManager(poll_s=0, resubmit_backoff_s=0, max_retries=0)
+    monkeypatch.setattr("batter.exec.slurm_mgr._states_from_squeue", lambda ids: {})
+    monkeypatch.setattr("batter.exec.slurm_mgr._states_from_sacct", lambda ids: {})
+    monkeypatch.setattr(mgr, "_submit", lambda spec: pytest.fail("duplicate submission"))
+    with pytest.raises(RuntimeError, match="job 42.*no confirmed terminal state"):
+        mgr.wait_until_done([SlurmJobSpec(tmp_path)])
+    assert (tmp_path / "JOBID").read_text() == "42\n"
+    assert not (tmp_path / "FAILED").exists()
+
+
+def test_accounting_delay_recovers_without_resubmitting(tmp_path, monkeypatch):
+    (tmp_path / "JOBID").write_text("42\n")
+    mgr = SlurmJobManager(poll_s=0, resubmit_backoff_s=0)
+    observations = iter([{}, {"42": "REQUEUED"}, {}])
+
+    def observe(ids):
+        state = next(observations)
+        if not state and (tmp_path / "started").exists():
+            (tmp_path / "FINISHED").touch()
+        if state:
+            (tmp_path / "started").touch()
+        return state
+
+    monkeypatch.setattr("batter.exec.slurm_mgr._states_from_squeue", observe)
+    monkeypatch.setattr("batter.exec.slurm_mgr._states_from_sacct", lambda ids: {})
+    monkeypatch.setattr(mgr, "_submit", lambda spec: pytest.fail("duplicate submission"))
+    mgr.wait_until_done([SlurmJobSpec(tmp_path)])
+    assert (tmp_path / "FINISHED").exists()
+
+
+@pytest.mark.parametrize("contents", ["", "unknown"])
+def test_unreadable_jobid_prevents_initial_submit(tmp_path, monkeypatch, contents):
+    (tmp_path / "JOBID").write_text(contents)
+    mgr = SlurmJobManager()
+    monkeypatch.setattr(mgr, "_submit", lambda spec: pytest.fail("duplicate submission"))
+    with pytest.raises(ValueError, match="Invalid Slurm job ID"):
+        mgr.wait_until_done([SlurmJobSpec(tmp_path)])
+
+
+@pytest.mark.parametrize("acknowledged_id", [None, "42"])
+def test_uncertain_submission_survives_manager_restart(
+    tmp_path, monkeypatch, acknowledged_id
+):
+    from batter.exec import slurm_mgr
+
+    spec = SlurmJobSpec(tmp_path)
+    (tmp_path / "SLURMM-run").write_text("#!/bin/sh\ntrue\n")
+    calls = []
+
+    def fake_sbatch(*args, **kwargs):
+        calls.append(args)
+        assert spec.jobid_path().read_text().strip() == "SUBMITTING"
+        output = f"Submitted batch job {acknowledged_id}" if acknowledged_id else "ambiguous"
+        return SimpleNamespace(returncode=0, stdout=output, stderr="")
+
+    write = slurm_mgr._write_text
+
+    def fail_receipt(path, text):
+        if text == "42\n":
+            raise OSError(errno.ENOSPC, "No space left on device")
+        write(path, text)
+
+    monkeypatch.setattr("subprocess.run", fake_sbatch)
+    monkeypatch.setattr(slurm_mgr, "_write_text", fail_receipt)
+    mgr = SlurmJobManager(submit_retry_delay_s=0)
+    with pytest.raises(RuntimeError, match="accepted job 42|successful sbatch output"):
+        mgr.ensure_running(spec)
+    assert spec.jobid_path().read_text().strip() == "SUBMITTING"
+    with pytest.raises(RuntimeError, match="Unconfirmed Slurm submission"):
+        SlurmJobManager().wait_until_done([spec])
+    assert len(calls) == 1
+
+
+def test_stale_resubmission_observation_preserves_new_job(tmp_path, monkeypatch):
+    spec = SlurmJobSpec(tmp_path)
+    spec.jobid_path().write_text("43\n")
+    mgr = SlurmJobManager()
+    monkeypatch.setattr(mgr, "_submit", lambda spec: pytest.fail("duplicate submission"))
+    assert not mgr._submit_if_current(spec, "42")
+    mgr.ensure_running(spec)
+    assert spec.jobid_path().read_text() == "43\n"
+
+
+def test_rejected_submission_restores_previous_receipt(tmp_path, monkeypatch):
+    spec = SlurmJobSpec(tmp_path)
+    (tmp_path / "SLURMM-run").write_text("#!/bin/sh\ntrue\n")
+    spec.jobid_path().write_text("42\n")
+    refused = SimpleNamespace(returncode=1, stdout="", stderr="Job submit limit")
+    monkeypatch.setattr("subprocess.run", lambda *a, **k: refused)
+    mgr = SlurmJobManager(submit_retry_limit=0)
+    with pytest.raises(RuntimeError, match="Job submit limit"):
+        mgr._submit_if_current(spec, "42")
+    assert spec.jobid_path().read_text() == "42\n"
+
+
+def test_lost_controller_reply_retains_submit_intent(tmp_path, monkeypatch):
+    spec = SlurmJobSpec(tmp_path)
+    (tmp_path / "SLURMM-run").write_text("#!/bin/sh\ntrue\n")
+    spec.jobid_path().write_text("42\n")
+    calls = []
+
+    def ambiguous_result(*args, **kwargs):
+        calls.append(args)
+        return SimpleNamespace(returncode=1, stdout="", stderr="Socket timed out on send/recv")
+
+    monkeypatch.setattr("subprocess.run", ambiguous_result)
+    mgr = SlurmJobManager(submit_retry_delay_s=0)
+    with pytest.raises(RuntimeError, match="without a confirmed rejection"):
+        mgr._submit_if_current(spec, "42")
+    assert len(calls) == 1
+    assert spec.jobid_path().read_text() == "SUBMITTING\n"
+
+
+@pytest.mark.parametrize("terminal", ["FINISHED", "FAILED"])
+def test_terminal_job_with_lost_receipt_can_resume(tmp_path, monkeypatch, terminal):
+    spec = SlurmJobSpec(tmp_path)
+    spec.jobid_path().write_text("SUBMITTING\n")
+    (tmp_path / terminal).touch()
+    mgr = SlurmJobManager()
+    monkeypatch.setattr(mgr, "_submit", lambda spec: pytest.fail("duplicate submission"))
+    mgr.wait_until_done([spec])
+    assert (tmp_path / terminal).is_file()

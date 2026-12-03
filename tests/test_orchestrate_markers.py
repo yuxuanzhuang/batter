@@ -368,3 +368,122 @@ def test_equil_progress_invalidated_when_finished_marker_missing(tmp_path):
 
     assert [s.name for s in remaining] == ["LIG1"]
     assert progress.exists() is False
+
+
+def test_removing_cached_artifact_invalidates_success(tmp_path):
+    system = _make_system(tmp_path)
+    marker = tmp_path / "marker.ok"
+    _register_example(tmp_path, "example_phase")
+    marker.touch()
+    assert markers.is_done(system, "example_phase")
+    marker.unlink()
+    assert not markers.is_done(system, "example_phase")
+    assert markers.partition_children_by_status([system], "example_phase") == ([], [system])
+
+
+def test_retry_preserves_completed_windows_and_outstanding_jobids(tmp_path):
+    windows = [tmp_path / "fe" / "z" / f"z{i:02d}" for i in range(3)]
+    for i, window in enumerate(windows):
+        window.mkdir(parents=True)
+        (window / "JOBID").write_text(str(123 + i))
+    (windows[0] / "FINISHED").touch()
+    (windows[1] / "FAILED").touch()
+    system = _make_system(tmp_path)
+    assert markers.handle_phase_failures([system], "fe", "retry") == [system]
+    assert (windows[0] / "FINISHED").exists()
+    assert (windows[0] / "JOBID").read_text() == "123"
+    assert not (windows[1] / "FAILED").exists()
+    assert not (windows[1] / "JOBID").exists()
+    assert (windows[2] / "JOBID").read_text() == "125"
+
+
+def test_retry_before_any_marker_exists(tmp_path):
+    _register_example(tmp_path, "example_phase")
+    child = _make_system(tmp_path)
+    assert markers.handle_phase_failures([child], "example_phase", "retry") == [child]
+
+
+def test_retry_keeps_completed_receipt_with_stale_failure(tmp_path):
+    finished = tmp_path / "fe" / "z" / "z00"
+    failed = tmp_path / "fe" / "z" / "z01"
+    for folder in (finished, failed):
+        folder.mkdir(parents=True)
+        (folder / "FAILED").touch()
+        (folder / "JOBID").write_text("42\n")
+    (finished / "FINISHED").touch()
+    (failed / "EQ_FINISHED").touch()  # This is a production retry.
+    child = _make_system(tmp_path)
+    assert markers.handle_phase_failures([child], "fe", "retry") == [child]
+    assert not (finished / "FAILED").exists()
+    assert (finished / "JOBID").read_text() == "42\n"
+    assert not (failed / "JOBID").exists()
+
+
+def test_retry_rechecks_failure_after_acquiring_submission_lock(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+
+    _register_example(tmp_path, "example_phase")
+    marker = tmp_path / "marker.fail"
+    marker.touch()
+
+    @contextmanager
+    def acquire_after_competing_retry(workdir):
+        assert workdir == tmp_path
+        marker.unlink()
+        (tmp_path / "JOBID").write_text("43\n")
+        yield
+
+    monkeypatch.setattr(markers, "_job_lock", acquire_after_competing_retry)
+    child = _make_system(tmp_path)
+    assert markers.handle_phase_failures([child], "example_phase", "retry") == [child]
+    assert (tmp_path / "JOBID").read_text() == "43\n"
+
+
+def test_failed_reanalysis_cannot_advance_stale_artifacts(tmp_path):
+    equil = tmp_path / "equil"
+    equil.mkdir()
+    (equil / "representative.pdb").touch()
+    (equil / "prolif_interactions.json").write_text(
+        json.dumps({"schema_version": markers._PROLIF_INTERACTIONS_SCHEMA_VERSION})
+    )
+    (equil / "stable_boresch_distance.json").write_text('{"schema_version":1}')
+    system = _make_system(tmp_path)
+    assert not markers.is_done(system, "equil_analysis")
+    assert markers.partition_children_by_status([system], "equil_analysis") == ([], [system])
+
+
+def test_archived_representative_without_trajectory_can_advance_then_refresh(tmp_path, monkeypatch):
+    from batter.exec.handlers import equil_analysis
+    from batter.pipeline.step import Step
+
+    system = _make_system(tmp_path)
+    equil = tmp_path / "equil"
+    equil.mkdir()
+    (equil / "FINISHED").touch()
+    (equil / "full.pdb").write_text("original topology")
+    (equil / "representative.pdb").write_text("archived structure")
+    (equil / "representative.rst7").write_text("archived coordinates")
+
+    def from_representative(*, paths, **kwargs):
+        paths["prolif_interactions"].write_text(json.dumps({
+            "schema_version": markers._PROLIF_INTERACTIONS_SCHEMA_VERSION,
+            "mode": "representative_only",
+        }))
+
+    monkeypatch.setattr(equil_analysis, "_write_representative_only_prolif", from_representative)
+    params = {"sim": {"system_name": "archive", "fe_type": "md", "eq_steps": 100},
+              "store_debug_files": True}
+    result = equil_analysis.equil_analysis_handler(Step(name="equil_analysis"), system, params)
+    stable = json.loads(result.artifacts["stable_boresch_distance"].read_text())
+    assert stable["mode"] == "archived_representative"
+    assert stable["usable"] is False
+    assert (equil / "representative.pdb").read_text() == "archived structure"
+    assert markers.partition_children_by_status([system], "equil_analysis") == ([system], [])
+    # An incomplete archive cannot be treated as a completed analysis.
+    restart = equil / "representative.rst7"
+    restart.write_bytes(b"")
+    assert not markers.is_done(system, "equil_analysis")
+    restart.write_text("restored coordinates")
+    # Restoring trajectories allows trajectory-based analysis on the next resume.
+    (equil / "md-01.nc").write_bytes(bytes(2048))
+    assert not markers.is_done(system, "equil_analysis")

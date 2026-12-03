@@ -8,6 +8,7 @@ from typing import List, Tuple, Dict, Sequence
 
 from loguru import logger
 
+from batter.exec.slurm_mgr import _job_lock
 from batter.systems.core import SimSystem
 from batter.pipeline.pipeline import Pipeline
 from batter.pipeline.step import Step
@@ -78,76 +79,42 @@ def partition_children_by_status(
     for child in children:
         spec = _phase_spec(child.root, phase)
         success_spec = spec.success or spec.required
-        is_success = _spec_satisfied(
+        is_success = _phase_inputs_current(child.root, phase) and _spec_satisfied(
             child.root, success_spec, phase, components=components
         )
         if is_success:
             ok.append(child)
             continue
-        is_failure = _spec_satisfied(
-            child.root, spec.failure, phase, components=components
-        )
-        if is_failure or not is_success:
-            bad.append(child)
+        bad.append(child)
     return ok, bad
 
 
-def _remove_patterns(
+def _reset_failed_workdirs(
     root: Path,
-    spec: List[List[str]],
-    *,
-    components: Sequence[str] | None = None,
-) -> bool:
-    removed = False
-    comp_cache = list(components) if components is not None else None
-    for group in spec:
-        for pattern in group:
-            for p in _expand_pattern(root, pattern, comp_cache=comp_cache):
-                if not p.exists():
-                    continue
-                try:
-                    if p.is_dir():
-                        for child in p.rglob("*"):
-                            if child.is_file():
-                                child.unlink(missing_ok=True)
-                        p.rmdir()
-                    else:
-                        p.unlink()
-                    removed = True
-                except Exception:
-                    logger.warning(f"Could not remove sentinel {p}")
-    return removed
-
-
-def _remove_phase_jobids(
-    root: Path,
-    phase_name: str,
     spec: PhaseState,
-    *,
-    components: Sequence[str] | None = None,
-) -> bool:
-    """Remove stale ``JOBID`` files for workdirs associated with ``phase_name``."""
-    removed = False
+    components: Sequence[str] | None,
+) -> None:
+    """Clear terminal failures while preserving completed windows and outstanding jobs."""
     comp_cache = list(components) if components is not None else None
     win_cache: dict[str, List[int]] = {}
-    candidate_dirs: set[Path] = set()
-
-    for pattern_group in list(spec.success or []) + list(spec.failure or []):
-        for pattern in pattern_group:
-            for expanded in _expand_pattern(root, pattern, comp_cache, win_cache):
-                candidate_dirs.add(expanded.parent)
-
-    for workdir in candidate_dirs:
-        jobid_path = workdir / "JOBID"
-        if not jobid_path.exists():
-            continue
-        try:
-            jobid_path.unlink()
-            removed = True
-        except Exception:
-            logger.warning(f"[{phase_name}] Could not remove stale JOBID file {jobid_path}")
-
-    return removed
+    terminal_names = {
+        Path(pattern).name
+        for group in spec.success
+        for pattern in group
+        if Path(pattern).name in {"FINISHED", "EQ_FINISHED"}
+    }
+    for group in spec.failure:
+        for pattern in group:
+            for marker in _expand_pattern(root, pattern, comp_cache, win_cache):
+                if not marker.is_file():
+                    continue
+                with _job_lock(marker.parent):
+                    # Another manager may have already reset and resubmitted.
+                    if not marker.is_file():
+                        continue
+                    if not any((marker.parent / name).is_file() for name in terminal_names):
+                        (marker.parent / "JOBID").unlink(missing_ok=True)
+                    marker.unlink()
 
 
 def handle_phase_failures(
@@ -167,7 +134,7 @@ def handle_phase_failures(
         Name of the phase being processed.
     mode
         Failure-handling strategy. ``"prune"`` removes failed systems, ``"retry"``
-        clears success/failure sentinels so the systems rerun, and any other value
+        clears failed workdirs for another attempt, and any other value
         raises an exception when failures are present.
 
     Returns
@@ -190,30 +157,12 @@ def handle_phase_failures(
             logger.warning(f"[{phase_name}] Pruning {len(bad)} ligand(s) that FAILED: {bad_names}")
             return ok
         if mode_lower == "retry":
-            retried = []
             for c in bad:
                 spec = _phase_spec(c.root, phase_name)
-                removed_failure = _remove_patterns(
-                    c.root, spec.failure, components=components
-                )
-                removed_success = _remove_patterns(
-                    c.root, spec.success, components=components
-                )
-                removed_jobid = _remove_phase_jobids(
-                    c.root, phase_name, spec, components=components
-                )
-                if removed_failure or removed_success or removed_jobid:
-                    retried.append(c)
-                else:
-                    logger.warning(
-                        "[{}] retry requested but no sentinels removed for {}",
-                        phase_name,
-                        c.meta.get("ligand", c.name),
-                    )
-            if retried:
-                names = ", ".join(c.meta.get("ligand", c.name) for c in retried)
-                logger.warning(f"[{phase_name}] Resetting failure state for {len(retried)} ligand(s): {names}")
-            return ok + retried
+                _reset_failed_workdirs(c.root, spec, components)
+            # A handler may fail before it can write any marker. It still gets
+            # the caller's one bounded retry, with its partial outputs intact.
+            return children
         raise RuntimeError(
             f"[{phase_name}] {len(bad)} ligand(s) FAILED: {bad_names}. "
             "Retry by rerunning `batter run <run.yaml> --on-failure retry` "
@@ -432,16 +381,27 @@ def is_done(
     bool
         ``True`` if the system meets the success specification, ``False`` otherwise.
     """
+    if not _phase_inputs_current(system.root, phase_name):
+        return False
+    spec = _phase_spec(system.root, phase_name)
+    required_spec = spec.required or spec.success
+    return _spec_satisfied(
+        system.root, required_spec, phase_name, components=components
+    )
+
+
+def _phase_inputs_current(root: Path, phase_name: str) -> bool:
+    """Check versioned analysis artifacts both when skipping and accepting a phase."""
     if phase_name == "equil_analysis":
-        unbound = system.root / "equil" / "UNBOUND"
-        prolif_path = system.root / "equil" / "prolif_interactions.json"
+        unbound = root / "equil" / "UNBOUND"
+        prolif_path = root / "equil" / "prolif_interactions.json"
         if not unbound.exists() and not _prolif_interactions_current(prolif_path):
             return False
-        stable_path = system.root / "equil" / "stable_boresch_distance.json"
+        stable_path = root / "equil" / "stable_boresch_distance.json"
         if not unbound.exists() and not _stable_boresch_distance_current(stable_path):
             return False
     if phase_name in {"prepare_fe", "prepare_fe_windows"}:
-        equil = system.root / "equil"
+        equil = root / "equil"
         unbound = equil / "UNBOUND"
         representative = equil / "representative.pdb"
         stable_path = equil / "stable_boresch_distance.json"
@@ -452,11 +412,14 @@ def is_done(
         ):
             return False
 
-    spec = _phase_spec(system.root, phase_name)
-    required_spec = spec.required or spec.success
-    return _spec_satisfied(
-        system.root, required_spec, phase_name, components=components
-    )
+    return True
+
+
+def _equil_analysis_trajectories(equil: Path) -> list[Path]:
+    return [
+        path for path in equil.glob("md-*.nc")
+        if path.is_file() and path.stat().st_size > 1024
+    ]
 
 
 def _stable_boresch_distance_current(path: Path) -> bool:
@@ -472,7 +435,18 @@ def _stable_boresch_distance_current(path: Path) -> bool:
         schema_version = int(data.get("schema_version", 0))
     except Exception:
         return False
-    return schema_version >= _STABLE_BORESCH_DISTANCE_SCHEMA_VERSION
+    if schema_version < _STABLE_BORESCH_DISTANCE_SCHEMA_VERSION:
+        return False
+    if data.get("mode") == "archived_representative":
+        equil = path.parent
+        return (
+            all(
+                artifact.is_file() and artifact.stat().st_size > 0
+                for artifact in (equil / "representative.pdb", equil / "representative.rst7")
+            )
+            and not ((equil / "full.pdb").is_file() and _equil_analysis_trajectories(equil))
+        )
+    return True
 
 
 def _prolif_interactions_current(path: Path) -> bool:
@@ -684,11 +658,10 @@ def _all_exist_with_progress(
             rel = p.relative_to(root).as_posix()
         except ValueError:
             rel = p.as_posix()
-        state = progress.get(rel)
-        if state:
-            continue
-        if p.exists():
+        if not p.exists():
+            if rel in progress:
+                updates[rel] = "0"
+            return False
+        if progress.get(rel) != "1":
             updates[rel] = "1"
-            continue
-        return False
     return True

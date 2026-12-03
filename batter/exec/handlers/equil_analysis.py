@@ -16,6 +16,7 @@ import pandas as pd
 from loguru import logger
 
 from batter._internal.ops.cleanup import cleanup_equil_after_analysis
+from batter.orchestrate.markers import _equil_analysis_trajectories, _stable_boresch_distance_current
 from batter.orchestrate.state_registry import register_phase_state
 from batter.pipeline.payloads import StepPayload
 from batter.pipeline.step import ExecResult, Step
@@ -203,23 +204,6 @@ def _paths(root: Path) -> dict[str, Path]:
         "full_pdb": eq / "full.pdb",
         "anchors_json": eq / "anchors.json",
     }
-
-
-def _stable_boresch_distance_current(path: Path) -> bool:
-    if not path.exists():
-        return False
-    sim_val = None
-    try:
-        data = json.loads(path.read_text())
-    except Exception:
-        return False
-    if not isinstance(data, dict):
-        return False
-    try:
-        schema_version = int(data.get("schema_version", 0))
-    except Exception:
-        return False
-    return schema_version >= _stable_boresch_distance_schema_version()
 
 
 def _prolif_interactions_current(path: Path) -> bool:
@@ -2867,41 +2851,55 @@ def equil_analysis_handler(
         _maybe_cleanup_equil(payload, p)
         return ExecResult(job_ids=[], artifacts=artifacts)
 
-    if not p["full_pdb"].exists():
-        if p["rep_pdb"].exists() and p["rep_rst"].exists():
-            logger.warning(
-                f"[equil_check:{lig}] missing {p['full_pdb']}; cannot backfill "
-                "stable Boresch distance, keeping existing representative.*"
-            )
-            if not _prolif_interactions_current(p["prolif_interactions"]):
-                try:
-                    _write_representative_only_prolif(
-                        paths=p,
-                        ligand_label=lig,
-                        residue_name=residue_name,
-                    )
-                except Exception as exc:
-                    _write_unusable_prolif_interactions(
-                        prolif_path=p["prolif_interactions"],
-                        ligand_label=lig,
-                        residue_name=residue_name,
-                        tail_fraction=1.0,
-                        mode="representative_only",
-                        reason=exc,
-                    )
-            artifacts = {
-                "representative_pdb": p["rep_pdb"],
-                "representative_rst7": p["rep_rst"],
-            }
-            if p["stable_boresch_distance"].exists():
-                artifacts["stable_boresch_distance"] = p["stable_boresch_distance"]
-            _add_existing_prolif_artifacts(artifacts, p)
-            _copy_equil_analysis_artifacts(p["equil_dir"])
-            _maybe_cleanup_equil(payload, p)
-            return ExecResult(job_ids=[], artifacts=artifacts)
-        raise FileNotFoundError(f"[equil_check:{lig}] missing {p['full_pdb']}")
-
     eq_steps = int(getattr(sim, "eq_steps", 0) or 0)
+    trajs = _sort_md_paths(_equil_analysis_trajectories(p["equil_dir"])) if eq_steps else []
+    archive_reason = None
+    if not p["full_pdb"].is_file():
+        archive_reason = FileNotFoundError(f"[equil_check:{lig}] missing {p['full_pdb']}")
+    elif eq_steps and not trajs:
+        archive_reason = FileNotFoundError(f"[equil_check:{lig}] no md-*.nc trajectories found for analysis")
+
+    if archive_reason is not None and all(
+        artifact.is_file() and artifact.stat().st_size > 0 for artifact in (p["rep_pdb"], p["rep_rst"])
+    ):
+        logger.warning(f"{archive_reason}; using the archived representative snapshot.")
+        if not _stable_boresch_distance_current(p["stable_boresch_distance"]):
+            _write_unusable_stable_boresch_distance(
+                stable_path=p["stable_boresch_distance"],
+                mode="archived_representative",
+                reason=archive_reason,
+            )
+        if not _prolif_interactions_current(p["prolif_interactions"]):
+            try:
+                _write_representative_only_prolif(
+                    paths=p,
+                    ligand_label=lig,
+                    residue_name=residue_name,
+                )
+            except Exception as exc:
+                _write_unusable_prolif_interactions(
+                    prolif_path=p["prolif_interactions"],
+                    ligand_label=lig,
+                    residue_name=residue_name,
+                    tail_fraction=1.0,
+                    mode="representative_only",
+                    reason=exc,
+                )
+        artifacts = {
+            "representative_pdb": p["rep_pdb"],
+            "representative_rst7": p["rep_rst"],
+            "stable_boresch_distance": p["stable_boresch_distance"],
+        }
+        _add_existing_prolif_artifacts(artifacts, p)
+        _copy_equil_analysis_artifacts(p["equil_dir"])
+        # If only the topology is missing, keep unprocessed trajectories for
+        # reanalysis when the topology is restored.
+        if not trajs:
+            _maybe_cleanup_equil(payload, p)
+        return ExecResult(job_ids=[], artifacts=artifacts)
+    if archive_reason is not None and not p["full_pdb"].is_file():
+        raise archive_reason
+
     if eq_steps == 0:
         eqnpt_appear = p["equil_dir"] / "eqnpt_appear.rst7"
         if not eqnpt_appear.exists():
@@ -2992,11 +2990,6 @@ def equil_analysis_handler(
 
     sim_val = None
     try:
-        # Build trajectory list from completed equil segments
-        trajs = _sort_md_paths(list(p["equil_dir"].glob("md-*.nc")))
-        trajs = [t for t in trajs if t.exists()]
-        # make sure each t is larger than 1 KB
-        trajs = [t for t in trajs if t.stat().st_size > 1024]
         if not trajs:
             raise FileNotFoundError(
                 f"[equil_check:{lig}] no md-*.nc trajectories found for analysis"
