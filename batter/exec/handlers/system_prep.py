@@ -220,6 +220,38 @@ def _apply_rotation(coords: np.ndarray, rotation: np.ndarray) -> np.ndarray:
     return np.asarray(coords, dtype=float) @ rotation.T
 
 
+def _fit_receptor_frame(u_prot, u_sys, selection):
+    """Fit an imported system whose preparation transform is unknown."""
+    mobile = u_prot.select_atoms(selection).select_atoms(
+        "name CA and not resname NMA ACE"
+    )
+    ref = u_sys.select_atoms(selection).select_atoms(
+        "name CA and not resname NMA ACE"
+    )
+
+    if mobile.n_atoms != ref.n_atoms:
+        raise ValueError(
+            f"Number of atoms in the alignment selection is different: protein_input: "
+            f"{mobile.n_atoms} and system_input {ref.n_atoms} \n"
+            f"The selection string is {selection} and name CA and not resname NMA ACE\n"
+            f"protein selected resids: {mobile.residues.resids}\n"
+            f"system selected resids: {ref.residues.resids}\n"
+            "set `protein_align` to a selection string that has the same number of atoms in both files"
+            "when running `create_system`."
+        )
+    if not mobile.n_atoms:
+        raise ValueError(f"Alignment selection {selection!r} matched no C-alpha atoms.")
+    mobile_com = mobile.center(weights=None)
+    ref_com = ref.center(weights=None)
+    mobile_coord = mobile.positions - mobile_com
+    ref_coord = ref.positions - ref_com
+
+    rotation, _ = align.rotation_matrix(mobile_coord, ref_coord)
+    if not np.isfinite(rotation).all():
+        raise ValueError("Protein alignment did not yield a finite rotation.")
+    return rotation, ref_com - _apply_rotation(mobile_com, rotation)
+
+
 def _xy_box_score(coords: np.ndarray) -> tuple[float, float, float]:
     spans = np.ptp(coords, axis=0)
     return (
@@ -951,6 +983,7 @@ class _SystemPrepRunner:
         self.retain_lig_prot: bool = True
         self.native_receptor_preparation = False
         self.native_membrane_receptor = None
+        self.packing_transform: tuple[np.ndarray, np.ndarray] | None = None
         self.ligand_ph: float = 7.4
         self.lipid_mol: List[str] = []
         self.membrane_simulation: bool = False
@@ -1079,37 +1112,11 @@ class _SystemPrepRunner:
 
         u_sys = _load_structure(self._system_input_pdb)
 
-        # get translation-rotation matrix
-        mobile = u_prot.select_atoms(self.protein_align).select_atoms(
-            "name CA and not resname NMA ACE"
-        )
-        ref = u_sys.select_atoms(self.protein_align).select_atoms(
-            "name CA and not resname NMA ACE"
-        )
-
-        if mobile.n_atoms != ref.n_atoms:
-            raise ValueError(
-                f"Number of atoms in the alignment selection is different: protein_input: "
-                f"{mobile.n_atoms} and system_input {ref.n_atoms} \n"
-                f"The selection string is {self.protein_align} and name CA and not resname NMA ACE\n"
-                f"protein selected resids: {mobile.residues.resids}\n"
-                f"system selected resids: {ref.residues.resids}\n"
-                "set `protein_align` to a selection string that has the same number of atoms in both files"
-                "when running `create_system`."
-            )
-        if not mobile.n_atoms:
-            raise ValueError(f"Alignment selection {self.protein_align!r} matched no C-alpha atoms.")
-        mobile_com = mobile.center(weights=None)
-        ref_com = ref.center(weights=None)
-        mobile_coord = mobile.positions - mobile_com
-        ref_coord = ref.positions - ref_com
-
-        rotation, _ = align.rotation_matrix(mobile_coord, ref_coord)
-        if not np.isfinite(rotation).all():
-            raise ValueError("Protein alignment did not yield a finite rotation.")
-        u_prot.atoms.positions = _apply_rotation(
-            u_prot.atoms.positions - mobile_com, rotation
-        ) + ref_com
+        if self.packing_transform is None:
+            rotation, translation = _fit_receptor_frame(u_prot, u_sys, self.protein_align)
+        else:
+            rotation, translation = self.packing_transform
+        u_prot.atoms.positions = _apply_rotation(u_prot.atoms.positions, rotation) + translation
 
         # Center the entire complex in the fitted protein frame, including solvent.
         center = u_prot.select_atoms("protein and name CA C N O").center_of_geometry()
@@ -1140,8 +1147,7 @@ class _SystemPrepRunner:
         # Reuse this exact affine transform for ligand coordinates. Refitting
         # the C-alphas loses rotations about a collinear alignment selection.
         self.alignment_rotation = self.box_rotation_matrix @ rotation
-        translation = ref_com - center - _apply_rotation(mobile_com, rotation)
-        self.alignment_translation = _apply_rotation(translation, self.box_rotation_matrix)
+        self.alignment_translation = _apply_rotation(translation - center, self.box_rotation_matrix)
 
         protein_aligned_path = self.ligands_folder / "protein_aligned.pdb"
         system_aligned_path = self.ligands_folder / "system_aligned.pdb"
@@ -1551,6 +1557,11 @@ class _SystemPrepRunner:
             self._system_topology = str(build_membrane(
                 Path(self._protein_input), directory, config, ligand_pdbs=poses
             ))
+            report = json.loads((directory / "membrane.json").read_text())
+            self.packing_transform = (
+                np.asarray(report["rotation_row_vectors"], dtype=float).T,
+                np.asarray(report["translation_angstrom"], dtype=float),
+            )
             self.lipid_mol = config.lipid_names
             self.membrane_simulation = True
             for filename in ("membrane.pdb", "membrane.json"):

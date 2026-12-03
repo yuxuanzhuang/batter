@@ -1249,3 +1249,26 @@ def test_native_preparation_keeps_structural_waters_and_rejects_unparameterized_
     receptor.write_text(source+_atom_line(11,"ZN","ZN","X",9,0.,9.,0.,"Zn")+"END\n")
     with pytest.raises(ValueError,match="ZN X:9"):
         runner._process_system()
+
+
+def test_native_alignment_uses_transform_that_reserved_the_bound_pose(tmp_path):
+    protein = tmp_path / "original.pdb"
+    system = tmp_path / "packed.pdb"
+    _make_protein_pdb(protein)
+    rotated = mda.Universe(str(protein))
+    positions = rotated.atoms.positions.copy()
+    row_rotation = np.array([[0., 1., 0.], [-1., 0., 0.], [0., 0., 1.]])
+    shift = np.array([5., 6., 7.])
+    rotated.atoms.positions = positions @ row_rotation + shift
+    rotated.atoms.write(str(system))
+    runner = _SystemPrepRunner(SimSystem(name="SYS", root=tmp_path / "run"), tmp_path)
+    runner._protein_input = str(protein)
+    runner._system_topology = runner._system_input_pdb = str(system)
+    runner.protein_align = "resid 1 and name CA"
+    runner.packing_transform = (row_rotation.T, shift)
+    runner.ligands_folder.mkdir(parents=True)
+    runner._get_alignment()
+    aligned = mda.Universe(runner._system_aligned_pdb).atoms.positions
+    mobile = mda.Universe(str(protein))
+    runner._align_2_system(mobile.atoms)
+    np.testing.assert_allclose(mobile.atoms.positions, aligned, atol=0.001)
