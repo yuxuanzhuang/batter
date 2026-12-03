@@ -516,3 +516,191 @@ def test_dd_builder_refuses_to_replace_started_window(tmp_path):
     with pytest.raises(ValueError, match="fresh run ID"):
         builder.build()
     assert old.read_text() == "&cntrl\n ntr=0\n/\n"
+
+
+def test_native_preparation_identity_includes_pose_and_receptor_bytes(tmp_path):
+    from batter.config.run import RunConfig
+    from batter.orchestrate.run_support import compatible_preparation, resolve_preparation
+
+    receptor = tmp_path / "protein.pdb"
+    pose = tmp_path / "ligand.sdf"
+    receptor.write_text("first receptor")
+    pose.write_text("first pose")
+    rc = RunConfig.model_validate({
+        "protocol": "md", "backend": "local",
+        "run": {"output_folder": str(tmp_path / "output")},
+        "create": {"protein_input": receptor, "ligand_paths": {"LIG": str(pose)},
+                   "membrane_build": {"lipids": {"POPC": 1}}},
+        "fe_sim": {"eq_steps": 1000},
+    })
+    directory = tmp_path / "execution"
+    sim = rc.resolved_sim_config()
+    original = resolve_preparation(rc, sim, tmp_path, directory, {}).identity
+    assert compatible_preparation(directory, original, reserve=True)
+    assert compatible_preparation(directory, original)
+    for source in (pose, receptor):
+        previous = source.read_bytes()
+        source.write_text("changed coordinates")
+        assert not compatible_preparation(directory, resolve_preparation(rc, sim, tmp_path, directory, {}).identity)
+        source.write_bytes(previous)
+    assert not compatible_preparation(directory, {})
+
+
+def test_existing_pre_native_runs_keep_their_equilibration_profile(tmp_path):
+    from batter.orchestrate.run_support import compatible_preparation
+
+    recorded = tmp_path / "artifacts/config/run_config.hash"
+    recorded.parent.mkdir(parents=True)
+    recorded.write_text("historical execution")
+    assert compatible_preparation(tmp_path, {})
+    assert not compatible_preparation(tmp_path, {"equilibration_profile": "az_mdrun"})
+
+
+@pytest.mark.parametrize("with_mapping", [False, True])
+def test_native_run_resumes_from_verified_raw_inputs(tmp_path, monkeypatch, with_mapping):
+    import yaml
+
+    root = tmp_path / "run"
+    recipe = tmp_path / "recipe"
+    source = recipe / "originals"
+    source.mkdir(parents=True)
+    files = {
+        "protein_input": ("receptor.pdb", "deposited coordinates"),
+        "system_input": ("bath.prmtop", "raw topology"),
+        "system_coordinate": ("frame.rst7", "raw coordinates"),
+    }
+    settings = {}
+    for key, (name, content) in files.items():
+        (source / name).write_text(content)
+        settings[key] = "originals/" + name
+    (source / "pose.sdf").write_text("original pose")
+    (source / "restrain.json").write_text("[]")
+    settings["extra_conformation_restraints"] = "originals/restrain.json"
+    if with_mapping:
+        (source / "poses.json").write_text('{"the pose":"pose.sdf"}')
+        settings["ligand_input"] = "originals/poses.json"
+    else:
+        settings["ligand_paths"] = {"THE_POSE": "originals/pose.sdf"}
+    config = {
+        "protocol": "md",
+        "run": {"run_id": "rep1", "output_folder": str(root), "allow_run_id_mismatch": True},
+        "create": settings.copy() if with_mapping else {"receptor_prep": {}, **settings},
+        "fe_sim": {"eq_steps": 1000},
+    }
+    if with_mapping:
+        config["fe_sim"]["equilibration_profile"] = "az_mdrun"
+    recipe_file = recipe / "run.yaml"
+    recipe_file.write_text(yaml.safe_dump(config))
+    execution = root / "executions/rep1"
+
+    class InputsVerified(Exception):
+        pass
+
+    def pipeline(*args, sys_params, **kwargs):
+        for key, (_, content) in files.items():
+            assert Path(sys_params[key]).read_text() == content
+        assert Path(sys_params["extra_conformation_restraints"]).read_text() == "[]"
+        pose, = sys_params["ligand_paths"].values()
+        assert Path(pose).read_text() == "original pose"
+        raise InputsVerified
+
+    monkeypatch.setattr(run_mod, "select_pipeline", pipeline)
+    monkeypatch.setattr(run_mod, "_preflight_required_python_packages", lambda: None)
+    monkeypatch.setattr(run_mod, "register_local_handlers", lambda _: None)
+    with pytest.raises(InputsVerified):
+        run_from_yaml(recipe_file)
+
+    receipt = execution / "artifacts/config/preparation-identity.json"
+    saved = receipt.read_bytes()
+    assert (execution / "artifacts/config/run_meta.json").is_file()
+    assert "ligand/THE_POSE" in json.loads(saved)["input_sha256"]
+
+    # Move the execution together with its recipe, leaving the original inputs behind.
+    moved_recipe = tmp_path / "another" / "recipe"
+    moved_recipe.mkdir(parents=True)
+    moved_yaml = moved_recipe / "run.yaml"
+    config["run"]["output_folder"] = str(tmp_path / "another/run")
+    moved_yaml.write_text(yaml.safe_dump(config))
+    root.rename(config["run"]["output_folder"])
+    execution = Path(config["run"]["output_folder"]) / "executions/rep1"
+    with pytest.raises(InputsVerified):
+        run_from_yaml(moved_yaml)
+
+    moved_originals = moved_recipe / "originals"
+    moved_originals.mkdir()
+    (moved_originals / "pose.sdf").write_text("different pose")
+    with pytest.raises(ValueError, match="Preparation inputs or equilibration profile changed"):
+        run_from_yaml(moved_yaml)
+    (moved_originals / "pose.sdf").unlink()
+
+    # Changed missing paths cannot become aliases for yesterday's inputs through allow-mismatch.
+    config["create"]["protein_input"] = "originals/new-receptor.pdb"
+    moved_yaml.write_text(yaml.safe_dump(config))
+    with pytest.raises(FileNotFoundError, match="Missing original preparation input protein_input"):
+        run_from_yaml(moved_yaml)
+    config["create"]["protein_input"] = settings["protein_input"]
+    moved_yaml.write_text(yaml.safe_dump(config))
+
+    config["create"]["receptor_prep"] = {"gaps": "split"}
+    moved_yaml.write_text(yaml.safe_dump(config))
+    with pytest.raises(ValueError, match="Preparation inputs or equilibration profile changed"):
+        run_from_yaml(moved_yaml)
+    if with_mapping:
+        del config["create"]["receptor_prep"]
+        (moved_originals / "poses.json").write_text('{"the pose":"replacement.sdf"}')
+        moved_yaml.write_text(yaml.safe_dump(config))
+        with pytest.raises(ValueError, match="Preparation inputs or equilibration profile changed"):
+            run_from_yaml(moved_yaml)
+        (moved_originals / "poses.json").unlink()
+    else:
+        config["create"]["receptor_prep"] = {}
+    moved_yaml.write_text(yaml.safe_dump(config))
+
+    raw = execution / "inputs/protein.pdb"
+    raw.write_text("aligned or repaired coordinates")
+    with pytest.raises(FileNotFoundError, match="No byte-identical staged copy of protein_input"):
+        run_from_yaml(moved_yaml)
+    assert (execution / "artifacts/config/preparation-identity.json").read_bytes() == saved
+
+    config["run"]["run_id"] = "fresh"
+    moved_yaml.write_text(yaml.safe_dump(config))
+    with pytest.raises(FileNotFoundError, match="Missing original preparation input"):
+        run_from_yaml(moved_yaml)
+
+
+def test_legacy_run_still_validates_missing_restraint_file(tmp_path):
+    import yaml
+
+    path = tmp_path / "run.yaml"
+    path.write_text(yaml.safe_dump({
+        "protocol": "md", "run": {"output_folder": "out"},
+        "create": {"ligand_paths": {"lig": "pose.pdb"},
+                   "extra_conformation_restraints": "absent.json"},
+        "fe_sim": {"eq_steps": 1000},
+    }))
+    with pytest.raises(ValueError, match="extra_conformation_restraints file does not exist"):
+        RunConfig.load(path)
+
+
+@pytest.mark.parametrize("builder_name", ["MABFEBuilder", "MASFEBuilder"])
+def test_overwriting_root_staging_preserves_physical_run_pins(tmp_path, builder_name):
+    from types import SimpleNamespace
+    from batter.systems.core import SimSystem
+    from batter.systems.mabfe import MABFEBuilder
+    from batter.systems.masfe import MASFEBuilder
+
+    pins = tmp_path / "artifacts/config"
+    pins.mkdir(parents=True)
+    for name in ("dd_solvent_restraint", "preparation-identity.json", "run_meta.json"):
+        (pins / name).write_text("reserved before builder.build")
+    (pins / "rbfe_network.json").write_text("old network")
+    (tmp_path / "artifacts/old-generated.prmtop").write_text("old topology")
+    args = SimpleNamespace(system_name="SYS", protein_input=None, system_input=None,
+                           system_coordinate=None, ligand_paths={}, lipid_mol=[],
+                           anchor_atoms=[], overwrite=True)
+    builder = {"MABFEBuilder": MABFEBuilder, "MASFEBuilder": MASFEBuilder}[builder_name]()
+    builder.build(SimSystem(name="SYS", root=tmp_path), args)
+    assert {p.name for p in pins.iterdir()} == {
+        "dd_solvent_restraint", "preparation-identity.json", "run_meta.json"
+    }
+    assert not (tmp_path / "artifacts/old-generated.prmtop").exists()

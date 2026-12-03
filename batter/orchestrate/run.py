@@ -63,6 +63,9 @@ from batter.orchestrate.results_io import (
     save_fe_records,
 )
 from batter.orchestrate.run_support import (
+    compatible_preparation,
+    resolve_preparation,
+    stage_preparation_inputs,
     compute_run_signature as _compute_run_signature,
     dd_solvent_payload,
     generate_run_id,
@@ -1430,7 +1433,11 @@ def _run_from_yaml_impl(
                 comparable_sig = hash_run_payload(dd_solvent_payload(stored_payload, prior))
             elif prior and stored_sig == raw_signature:
                 comparable_sig = config_signature
-        if not mode_changed and _resolve_signature_conflict(
+        prep = resolve_preparation(rc, sim_cfg, yaml_dir, run_dir, raw_payload)
+        different_prep = not compatible_preparation(run_dir, prep.identity)
+        if different_prep and requested_run_id != "auto":
+            raise ValueError(f"Preparation inputs or equilibration profile changed for {run_dir}. Use a fresh run ID.")
+        if not (mode_changed or different_prep) and _resolve_signature_conflict(
             comparable_sig,
             config_signature,
             requested_run_id,
@@ -1440,6 +1447,8 @@ def _run_from_yaml_impl(
             stored_payload=stored_payload,
             current_payload=config_payload,
         ):
+            if not compatible_preparation(run_dir, prep.identity, reserve=True):
+                raise ValueError(f"A concurrent run reserved different preparation inputs in {run_dir}.")
             if is_dd_solvent:
                 pin_dd_solvent_mode(run_dir, mode)
                 sim_cfg = sim_cfg.model_copy(update={"dd_solvent_restraint": mode})
@@ -1469,19 +1478,30 @@ def _run_from_yaml_impl(
 
     # Ligands
     lig_original_names: Dict[str, str] = {}
-    staged_lig_map = discover_staged_ligands(run_dir)
+    staged_lig_map = {} if prep.identity else discover_staged_ligands(run_dir)
     stored_names = _load_stored_ligand_names(run_dir)
     requested_lig_map: Dict[str, Path] = {}
     requested_original_names: Dict[str, str] = {}
-    try:
-        requested_lig_map, requested_original_names = resolve_ligand_map(rc, yaml_dir)
-    except Exception as exc:
-        if not staged_lig_map:
-            raise
-        logger.debug(
-            "Could not resolve current ligand input; resuming from staged ligands only: {}",
-            exc,
-        )
+    if prep.identity:
+        stage_preparation_inputs(prep)
+        for key in ("protein_input", "system_input", "system_coordinate",
+                    "extra_conformation_restraints"):
+            if key in prep.staged:
+                setattr(rc.create, key, prep.staged[key])
+        requested_original_names = prep.ligand_names
+        requested_lig_map = {
+            name: prep.staged[f"ligand/{name}"] for name in requested_original_names
+        }
+    else:
+        try:
+            requested_lig_map, requested_original_names = resolve_ligand_map(rc, yaml_dir)
+        except Exception as exc:
+            if not staged_lig_map:
+                raise
+            logger.debug(
+                "Could not resolve current ligand input; resuming from staged ligands only: {}",
+                exc,
+            )
 
     if staged_lig_map:
         if requested_lig_map:
@@ -1513,16 +1533,21 @@ def _run_from_yaml_impl(
         if lig_original_names:
             _store_ligand_names(run_dir, lig_original_names)
     else:
-        # Fall back to YAML resolution (requires original paths/files to exist)
+        # Use verified native inputs or the freshly resolved legacy source files.
         lig_map = requested_lig_map
         lig_original_names = requested_original_names
         if lig_original_names:
             _store_ligand_names(run_dir, lig_original_names)
-        _store_resolved_ligand_input(run_dir, lig_map)
+        if not prep.identity:
+            _store_resolved_ligand_input(run_dir, lig_map)
+        elif not _load_resolved_ligand_input(run_dir):
+            _store_resolved_ligand_input(run_dir, {
+                name: prep.paths[f"ligand/{name}"] for name in lig_map
+            })
     rc.create.ligand_paths = {k: str(v) for k, v in lig_map.items()}
 
     # Build system-prep params exactly once (after run_dir is known)
-    extra_conf_path = _materialize_extra_conf_restraints(
+    extra_conf_path = prep.staged.get("extra_conformation_restraints") or _materialize_extra_conf_restraints(
         rc.create.extra_conformation_restraints, run_dir, yaml_dir
     )
     sys_params = {
@@ -1530,6 +1555,8 @@ def _run_from_yaml_impl(
         "param_outdir": str(rc.create.param_outdir),
         "system_name": rc.create.system_name,
         "protein_input": str(rc.create.protein_input),
+        "membrane_build": rc.create.membrane_build.model_dump() if rc.create.membrane_build else None,
+        "receptor_prep": rc.create.receptor_prep.model_dump() if rc.create.receptor_prep else None,
         "system_input": str(rc.create.system_input) if rc.create.system_input else None,
         "system_coordinate": (
             str(rc.create.system_coordinate) if rc.create.system_coordinate else None
@@ -1540,6 +1567,8 @@ def _run_from_yaml_impl(
         "lipid_mol": list(rc.create.lipid_mol or []),
         "other_mol": list(rc.create.other_mol or []),
         "ligand_ff": rc.create.ligand_ff,
+        "receptor_ff": rc.create.receptor_ff,
+        "lipid_ff": rc.create.lipid_ff,
         "retain_lig_prot": bool(rc.create.retain_lig_prot),
         "charge": rc.create.param_charge,
         "yaml_dir": str(yaml_dir),

@@ -6,7 +6,7 @@ from typing import Dict, Iterable, List, Mapping, Optional, Sequence
 
 from loguru import logger
 
-from .core import SimSystem, SystemBuilder, CreateSystemLike
+from .core import clear_build_artifacts, stage_input, SimSystem, SystemBuilder, CreateSystemLike
 
 __all__ = [
     "MASFEBuilder",
@@ -66,7 +66,7 @@ class MASFEBuilder(SystemBuilder):
 
         if args.overwrite:
             logger.warning("overwrite=True — wiping and re-preparing artifacts under {}", artifacts_dir)
-            self._clean_dir(artifacts_dir)
+            clear_build_artifacts(artifacts_dir, getattr(args, "extra_conformation_restraints", None))
 
         # Namespace ligand inputs so resume logic never confuses them with
         # other shared inputs.
@@ -200,7 +200,7 @@ class MASFEBuilder(SystemBuilder):
             src = Path(src)
             dst = dst_dir / f"{name}{src.suffix}"
             dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, dst)
+            stage_input(src, dst)
             staged.append(dst)
         return staged
 

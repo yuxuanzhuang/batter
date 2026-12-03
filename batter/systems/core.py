@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace, field
 from pathlib import Path
+import shutil
 from typing import Any, Dict, Mapping, Optional, Tuple, Sequence, Protocol
 
 
@@ -11,6 +12,34 @@ __all__ = [
     "SystemBuilder",
     "SystemMeta",
 ]
+
+
+def clear_build_artifacts(directory: Path, restraint_file=None) -> None:
+    """Reset generated stage results while retaining run identity and scheduler state."""
+    config_inputs = {
+        "preparation-identity.json", "dd_solvent_restraint", "ligand_input.resolved.json",
+        "run_config.hash", "run_config.normalized.json", "run_config.yaml",
+        "run_meta.json", "sim.resolved.yaml",
+    }
+    if restraint_file:
+        config_inputs.add(Path(restraint_file).name)
+    to_remove = []
+    for path in directory.iterdir():
+        if path.name == "config" and path.is_dir():
+            to_remove.extend(p for p in path.iterdir() if p.name not in config_inputs)
+        elif path.name not in {"ligand_names.json", "slurm"}:
+            to_remove.append(path)
+    for path in to_remove:
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+        else:
+            path.unlink()
+
+
+def stage_input(source: Path, target: Path) -> None:
+    """An archived execution can already be using its canonical raw input."""
+    if not target.is_file() or not target.samefile(source):
+        shutil.copy2(source, target)
 
 
 @dataclass(frozen=True, slots=True)

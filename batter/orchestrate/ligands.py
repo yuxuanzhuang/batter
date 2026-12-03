@@ -15,14 +15,16 @@ from batter.config.utils import (
 
 
 def resolve_ligand_map(
-    run_cfg, yaml_dir: Path
+    run_cfg, yaml_dir: Path, *, require_files: bool = True, mapping_copy: Path | None = None
 ) -> Tuple[Dict[str, Path], Dict[str, str]]:
     """Resolve ligands from RunConfig sources (paths list or JSON mapping).
 
     Entries from ``create.ligand_paths`` are merged with ``create.ligand_input``;
     the latter may override the exact same original key. Relative paths are resolved
     against the YAML location (or JSON file parent). Ligand identifiers are sanitized
-    for filesystem safety and ambiguous sanitized names are rejected.
+    for filesystem safety and ambiguous sanitized names are rejected. An archived
+    mapping is decoded relative to the configured JSON location. Archive validation
+    can inspect individual paths by supplying ``require_files=False``.
     """
     lig_map: Dict[str, Path] = {}
     original_names: Dict[str, str] = {}
@@ -71,7 +73,7 @@ def resolve_ligand_map(
     if lig_json:
         jpath = Path(lig_json)
         jpath = jpath if jpath.is_absolute() else (yaml_dir / jpath)
-        data = json.loads(jpath.read_text())
+        data = json.loads((mapping_copy or jpath).read_text())
 
         if isinstance(data, dict):
             items = data.items()
@@ -111,7 +113,7 @@ def resolve_ligand_map(
         )
 
     missing = [str(p) for p in lig_map.values() if not p.exists()]
-    if missing:
+    if require_files and missing:
         raise FileNotFoundError(f"Ligand file(s) not found: {missing}")
 
     return lig_map, original_names

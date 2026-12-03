@@ -6,7 +6,7 @@ from typing import Dict, Iterable, List, Mapping, Optional, Sequence
 
 from loguru import logger
 
-from .core import SimSystem, SystemBuilder, CreateSystemLike
+from .core import clear_build_artifacts, stage_input, SimSystem, SystemBuilder, CreateSystemLike
 
 
 __all__ = [
@@ -61,7 +61,7 @@ class MABFEBuilder(SystemBuilder):
 
         if args.overwrite:
             logger.warning("overwrite=True — wiping and re-preparing artifacts under {}", artifacts_dir)
-            self._clean_dir(artifacts_dir)
+            clear_build_artifacts(artifacts_dir, getattr(args, "extra_conformation_restraints", None))
 
         # Stage shared inputs with their actual suffixes
         staged_protein = self._stage_optional(
@@ -212,7 +212,7 @@ class MABFEBuilder(SystemBuilder):
             return None
         dst = dst_dir / filename
         dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(maybe_src, dst)
+        stage_input(maybe_src, dst)
         return dst
 
     @staticmethod
@@ -225,7 +225,7 @@ class MABFEBuilder(SystemBuilder):
             src = Path(src)
             dst = dst_dir / f"{name}{src.suffix}"
             dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, dst)
+            stage_input(src, dst)
             staged.append(dst)
         return staged
 

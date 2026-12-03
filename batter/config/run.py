@@ -4,7 +4,7 @@ from pathlib import Path
 import json
 import re
 from typing import Any, Dict, Optional, Literal, List, Mapping, Iterable, Tuple
-from pydantic import BaseModel, Field, ConfigDict, field_validator, model_validator
+from pydantic import BaseModel, Field, ConfigDict, ValidationInfo, field_validator, model_validator
 
 from batter.config.defaults import DEFAULT_N_BOOTSTRAPS, DEFAULT_NTPR
 from batter.config.simulation import PROTOCOL_TO_FE_TYPE, SimulationConfig
@@ -438,7 +438,7 @@ class CreateArgs(BaseModel):
         return self
 
     @model_validator(mode="after")
-    def _check_extra_restraints(self):
+    def _check_extra_restraints(self, info: ValidationInfo):
         if self.extra_conformation_restraints and self.extra_restraints:
             raise ValueError(
                 "Cannot specify both `extra_conformation_restraints` and `extra_restraints`."
@@ -447,6 +447,8 @@ class CreateArgs(BaseModel):
         if self.extra_conformation_restraints:
             p = Path(self.extra_conformation_restraints)
             if not p.exists():
+                if (info.context or {}).get("verify_archived_preparation"):
+                    return self
                 raise ValueError(
                     f"extra_conformation_restraints file does not exist: {p}"
                 )
@@ -1437,7 +1439,13 @@ class RunConfig(BaseModel):
                     create_data["extra_conformation_restraints"] = str(
                         (p.parent / conf_path).resolve()
                     )
-        cfg = cls.model_validate(data)
+        fe = data.get("fe_sim") or data.get("fe") or {}
+        verify_archive = isinstance(create_data, dict) and (
+            create_data.get("receptor_prep") is not None
+            or create_data.get("membrane_build") is not None
+            or (isinstance(fe, dict) and fe.get("equilibration_profile", "batter") != "batter")
+        )
+        cfg = cls.model_validate(data, context={"verify_archived_preparation": verify_archive})
         return cfg.with_base_dir(p.parent)
 
     @classmethod

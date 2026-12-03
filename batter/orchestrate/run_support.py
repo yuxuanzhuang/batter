@@ -7,10 +7,13 @@ helpers to keep ``run.py`` focused on orchestration flow.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import fcntl
 import hashlib
 import os
+import shutil
+from tempfile import NamedTemporaryFile
 import json
 from pathlib import Path
 from typing import Any, Dict, Tuple, Type
@@ -73,6 +76,163 @@ def dd_solvent_payload(payload: dict, mode: str) -> dict:
     config = payload["config"]
     fe_sim = {**(config.get("fe_sim") or {}), "dd_solvent_restraint": mode}
     return {**payload, "config": {**config, "fe_sim": fe_sim}}
+
+
+@dataclass
+class PreparationInputs:
+    identity: dict
+    paths: dict[str, Path]
+    ligand_names: dict[str, str]
+    staged: dict[str, Path]
+
+
+def _digest(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def resolve_preparation(rc, sim, yaml_dir: Path, run_dir: Path, payload: dict) -> PreparationInputs:
+    """Resolve original input bytes, using verified raw staging copies only on resume."""
+    from batter.orchestrate.ligands import resolve_ligand_map
+
+    receptor = rc.create.receptor_prep
+    membrane = rc.create.membrane_build
+    profile = getattr(sim, "equilibration_profile", "batter")
+    if receptor is None and membrane is None and profile == "batter":
+        return PreparationInputs({}, {}, {}, {})
+    identity = {
+        "equilibration_profile": profile,
+        "receptor_prep": receptor.model_dump() if receptor else None,
+        "membrane_build": membrane.model_dump() if membrane else None,
+        "build_settings": rc.create.model_dump(
+            mode="json", exclude={
+                "protein_input", "system_input", "system_coordinate", "ligand_input", "ligand_paths",
+                "system_name", "param_outdir", "overwrite", "receptor_prep", "membrane_build",
+            },
+        ),
+    }
+    if profile != "batter":
+        identity["stage_settings"] = {
+            k: getattr(sim, k, None) for k in
+            ("temperature", "dt", "cut", "gamma_ln", "barostat", "lipid_mol", "cation", "anion")
+        }
+    previous = run_dir / "artifacts/config/preparation-identity.json"
+    previous_hashes = {}
+    if previous.is_file():
+        with previous.open() as stream:
+            fcntl.flock(stream, fcntl.LOCK_SH)
+            content = stream.read()
+            if content:
+                previous_hashes = json.loads(content).get("input_sha256", {})
+    stored_create = (stored_payload(run_dir) or {}).get("config", {}).get("create", {})
+    current_create = payload.get("config", {}).get("create", {})
+    inputs = run_dir / "inputs"
+    paths, hashes, staged = {}, {}, {}
+
+    def resolve(key, original, copies, fields):
+        staged[key] = copies[0]
+        previous_digest = previous_hashes.get(key)
+        if original.exists():
+            paths[key] = original
+            hashes[key] = _digest(original)
+        else:
+            if not previous_digest or any(
+                stored_create.get(field) != current_create.get(field) for field in fields
+            ):
+                raise FileNotFoundError(f"Missing original preparation input {key}: {original}")
+            for candidate in copies:
+                if candidate.is_file() and _digest(candidate) == previous_digest:
+                    paths[key], hashes[key] = candidate, previous_digest
+                    break
+            else:
+                raise FileNotFoundError(
+                    f"No byte-identical staged copy of {key} for {original} in {run_dir}."
+                )
+        # A subsequently modified raw pose can otherwise reach a child simulation
+        # even when the original and the parent's staged copy are both intact.
+        if previous_digest == hashes[key]:
+            for candidate in copies:
+                if candidate.is_file() and candidate != paths[key] and _digest(candidate) != previous_digest:
+                    raise ValueError(f"Staged preparation input {key} changed: {candidate}")
+
+    for key, stem in (("protein_input", "protein"), ("system_input", "system"),
+                      ("system_coordinate", "system")):
+        value = getattr(rc.create, key)
+        if value is not None:
+            original = yaml_dir / value
+            resolve(key, original, [inputs / (stem + original.suffix)], [key])
+
+    mapping_copy = None
+    # The original ligand mapping has relative paths interpreted against its original
+    # directory. Keep its bytes as well as the source structures used by the builder.
+    if rc.create.ligand_input is not None:
+        key = "ligand_input"
+        original = yaml_dir / rc.create.ligand_input
+        resolve(key, original, [inputs / "preparation/ligand_input.json"], [key])
+        mapping_copy = paths[key]
+    if rc.create.extra_conformation_restraints is not None:
+        key = "extra_conformation_restraints"
+        original = yaml_dir / rc.create.extra_conformation_restraints
+        resolve(key, original, [inputs / "preparation/extra_conformation_restraints.json"], [key])
+        # The user-facing path is checked when falling back. Its resolved absolute
+        # path is not a physical parameter and changes when moving an execution.
+        identity["build_settings"].pop(key, None)
+
+    poses, names = resolve_ligand_map(
+        rc, yaml_dir, require_files=False, mapping_copy=mapping_copy
+    )
+    for name, original in poses.items():
+        filename = name + original.suffix
+        copies = [inputs / "ligands" / filename,
+                  run_dir / "simulations" / name / "inputs" / ("ligand" + original.suffix)]
+        resolve(f"ligand/{name}", original, copies, ["ligand_paths", "ligand_input"])
+    identity["input_sha256"] = hashes
+    return PreparationInputs(identity, paths, names, staged)
+
+
+def stage_preparation_inputs(prep: PreparationInputs) -> None:
+    """Stage exactly the selected bytes at the paths shared with the normal builders."""
+    for key, target in prep.staged.items():
+        source = prep.paths[key]
+        digest = prep.identity["input_sha256"][key]
+        if target.is_file():
+            if _digest(target) != digest:
+                raise ValueError(f"Archived {key} differs from the accepted preparation: {target}")
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with NamedTemporaryFile(dir=target.parent, delete=False) as stream:
+                temp = Path(stream.name)
+            try:
+                shutil.copyfile(source, temp)
+                if _digest(temp) != digest:
+                    raise ValueError(f"Preparation input changed while staging {source}")
+                os.replace(temp, target)
+            finally:
+                temp.unlink(missing_ok=True)
+
+
+def compatible_preparation(run_dir: Path, current: dict, *, reserve: bool = False) -> bool:
+    """Compare or reserve a run's preparation identity, including pre-feature runs."""
+    directory = run_dir / "artifacts/config"
+    record = directory / "preparation-identity.json"
+    if not record.exists() and not reserve:
+        staged = any((run_dir / name).exists() for name in (
+            "artifacts/config/run_config.hash", "artifacts/.prepared", "all-ligands/manifest.json",
+            "simulations",
+        ))
+        return not staged or not current
+    directory.mkdir(parents=True, exist_ok=True)
+    with record.open("a+" if reserve else "r") as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX if reserve else fcntl.LOCK_SH)
+        stream.seek(0)
+        previous = stream.read()
+        if previous:
+            return json.loads(previous) == current
+        if reserve:
+            stream.write(json.dumps(current, sort_keys=True) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        return True
 
 
 def pin_dd_solvent_mode(run_dir: Path, mode: str) -> None:
