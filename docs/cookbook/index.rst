@@ -12,7 +12,6 @@ need a full tutorial.
    receptor_preparation
    native_membrane
    equilibration_profiles
-   equilibration_profiles
    slurm_headers
    production_runs
    remote_bundled_jobs
