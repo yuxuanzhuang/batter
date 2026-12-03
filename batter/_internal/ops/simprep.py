@@ -9,8 +9,8 @@ import shutil
 import shlex
 import sys
 import re
-import random
 
+from batter.systemprep.helpers import bulk_dummy_position
 from batter.utils.builder_utils import get_buffer_z
 from loguru import logger
 
@@ -84,12 +84,6 @@ def _heavy_or_all_center_of_mass(atoms: mda.core.groups.AtomGroup) -> np.ndarray
     if heavy.n_atoms:
         return heavy.center_of_mass()
     return atoms.center_of_mass()
-
-
-def _first_atom_position(atoms: mda.core.groups.AtomGroup) -> np.ndarray:
-    if atoms.n_atoms == 0:
-        raise ValueError("Cannot place DUM atom from an empty atom group.")
-    return np.asarray(atoms[0].position, dtype=float).copy()
 
 
 def _safe_resid(resid: int) -> int:
@@ -1684,42 +1678,6 @@ def create_simulation_dir_x(ctx: BuildContext) -> None:
     u_alter_lig_merged = mda.Merge(u_alter_lig_pocket.atoms, u_alter_lig)
     u_alter_lig_merged.atoms.write(dest_dir / "alter_ligand.pdb")
 
-    # write alter_ligand.prmtop as a combined res_alt.prmtop + res_alt.prmtop
-    res_alt_prmtop = pmd.load_file((dest_dir / f"{res_alt}.prmtop").as_posix())
-    alt_ligand = res_alt_prmtop + res_alt_prmtop
-    alt_ligand.save((dest_dir / "alter_ligand.prmtop").as_posix(), overwrite=True)
-    u_lig_alter = mda.Universe(dest_dir / "alter_ligand.prmtop", dest_dir / "alter_ligand.pdb")
-    # only one present in the system
-    q = u_lig_alter.atoms.charges.sum() / 2.0
-    u_lig_charge = int(np.rint(q))
-    if u_lig_charge != 0:
-        # add ion to the system
-        ion = mda.Universe.empty(
-            n_atoms=np.abs(u_lig_charge),
-            n_residues=np.abs(u_lig_charge),
-            atom_resindex=list(range(np.abs(u_lig_charge))),
-            trajectory=True,
-        )
-
-        # topology attrs (minimal but useful)
-        ion_name = ion_def[0] if u_lig_charge < 0 else ion_def[1]
-        ion.add_TopologyAttr("name", [ion_name] * np.abs(u_lig_charge))
-        ion.add_TopologyAttr("type", [ion_name] * np.abs(u_lig_charge))
-        ion.add_TopologyAttr("resname", [ion_name] * np.abs(u_lig_charge))
-        ion.add_TopologyAttr("resids", list(range(1, np.abs(u_lig_charge) + 1)))
-
-        # coordinates by adding random number to a random water
-        water = u_ref.select_atoms(f"water and not around 10 (protein or resname {res_ref})")
-
-        pos = np.asarray(
-            [
-                random.choice(water).position + np.random.rand(3)
-                for i in range(np.abs(u_lig_charge))
-            ]
-        ).reshape(np.abs(u_lig_charge), 3)
-        ion.atoms.positions = pos
-        ion.atoms.write(dest_dir / "ions.pdb")
-
     # update ref_vac positions
     ref_vac = mda.Universe(dest_dir / "ref_vac.pdb")
     ref_vac.atoms.positions = u_ref.atoms.positions[: ref_vac.atoms.n_atoms]
@@ -1740,7 +1698,7 @@ def create_simulation_dir_x(ctx: BuildContext) -> None:
         )
     dum_l = ref_vac.select_atoms('resname DUM')[1]
     ref_res_atoms = ref_vac.select_atoms(f"resname {res_ref}").residues[1].atoms
-    dum_l.position = _first_atom_position(ref_res_atoms)
+    dum_l.position = bulk_dummy_position(ref_res_atoms.positions)
 
     ref_vac.atoms.write(dest_dir / "ref_vac.pdb")
 
@@ -1853,9 +1811,9 @@ def create_simulation_dir_lig(ctx: BuildContext) -> None:
         _copy_if_exists(p, dest_dir / p.name)
 
     # write build.pdb with dum atom + ligand
-    # the position of the DUM atom is the first ligand atom
+    # place the DUM close to its first-atom anchor without a zero pair distance
     u_lig = mda.Universe(dest_dir / f"{mol}.pdb")
-    dum_position = _first_atom_position(u_lig.atoms)
+    dum_position = bulk_dummy_position(u_lig.atoms.positions)
     u_dum = mda.Universe.empty(
         1, n_residues=1, atom_resindex=[0], residue_segindex=[0], trajectory=True
     )

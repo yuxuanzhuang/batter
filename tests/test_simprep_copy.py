@@ -131,7 +131,7 @@ def test_read_ligand_anchor_names_allows_single_apo_anchor(tmp_path):
     assert simprep._read_ligand_anchor_names(anchors) == ("DU1", None, None)
 
 
-def test_create_simulation_dir_lig_places_dum_at_first_ligand_atom(tmp_path):
+def test_create_simulation_dir_lig_places_dum_near_first_ligand_atom(tmp_path):
     system_root = tmp_path / "system"
     build_dir = tmp_path / "build"
     amber_dir = tmp_path / "amber"
@@ -169,7 +169,7 @@ def test_create_simulation_dir_lig_places_dum_at_first_ligand_atom(tmp_path):
             float(simprep._field(dum_line, 38, 46)),
             float(simprep._field(dum_line, 46, 54)),
         ],
-        [1.0, 2.0, 3.0],
+        [1.05, 2.0, 3.0],
     )
 
 

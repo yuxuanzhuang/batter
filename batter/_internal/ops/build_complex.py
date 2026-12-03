@@ -3568,7 +3568,8 @@ def build_complex_z(ctx) -> bool:
         )
 
     sdr_dist, abs_z, buffer_z_left = get_sdr_dist(
-        str(_p("complex.pdb")), lig_resname=mol, buffer_z=buffer_z
+        str(_p("complex.pdb")), lig_resname=mol, buffer_z=buffer_z,
+        environment_resnames=[*(lipid_mol or ()), *(other_mol or ())],
     )
     # save for future stages
     with open(_p("sdr_info.txt"), "wt") as f:

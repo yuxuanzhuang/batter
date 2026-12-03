@@ -1491,11 +1491,42 @@ def get_buffer_z(protein_file: str | Path, targeted_buf: float = 20.0) -> float:
     return float(required_extra)
 
 
+def bulk_dummy_position(positions: np.ndarray) -> np.ndarray:
+    """Keep the bulk anchor's z coordinate and avoid a singular zero pair distance.
+
+    The bulk restraint still uses the first ligand atom. At 0.05 Å, its
+    10 kcal/mol/Å² harmonic restraint starts at only 0.025 kcal/mol.
+    """
+    coordinates = np.asarray(positions, dtype=float)
+    if (
+        coordinates.ndim != 2
+        or coordinates.shape[1:] != (3,)
+        or not len(coordinates)
+        or not np.isfinite(coordinates).all()
+    ):
+        raise ValueError("Bulk dummy placement requires finite ligand coordinates.")
+    offsets = np.array(
+        [[0.05, 0.0, 0.0], [-0.05, 0.0, 0.0], [0.0, 0.05, 0.0], [0.0, -0.05, 0.0]]
+    )
+    sites = coordinates[0] + offsets
+    clearance = np.linalg.norm(sites[:, None, :] - coordinates[None, :, :], axis=2).min(
+        axis=1
+    )
+    for site, distance in zip(sites, clearance):
+        if distance > 0.04:
+            return site
+    raise ValueError(
+        "Could not place the bulk dummy near its first-atom anchor without an atomic overlap."
+    )
+
+
 def get_sdr_dist(
     protein_file: str | Path,
     lig_resname: str,
     buffer_z: float,
-) -> (float, float, float):
+    *,
+    environment_resnames: Sequence[str] = (),
+) -> tuple[float, float, float]:
     """
     Compute a Z-shift (Å) for the ligand to place it roughly mid-solvent.
 
@@ -1510,15 +1541,14 @@ def get_sdr_dist(
     if ligand.n_atoms == 0:
         raise ValueError(f"Ligand {lig_resname} not found in {protein_file}")
 
-    prot_sel = "protein and not (resname WAT SPC TIP3 TIP3P TIP4P OPC NA+ Na+ K+ Cl-)"
-    protein = (
-        u.select_atoms(prot_sel)
-        if u.select_atoms(prot_sel).n_atoms
-        else u.select_atoms("protein")
-    )
-
-    prot_z_max = protein.positions[:, 2].max()
-    prot_z_min = protein.positions[:, 2].min()
+    protein = u.select_atoms("protein")
+    if not len(protein):
+        raise ValueError(f"No protein atoms in {protein_file} for SDR placement.")
+    # The bulk copy needs the same separation from membrane and cofactor atoms
+    # as from the receptor, including across the opposite periodic z face.
+    environment = u.atoms[np.isin(u.atoms.resnames, environment_resnames)]
+    z = np.concatenate((protein.positions[:, 2], environment.positions[:, 2]))
+    prot_z_max, prot_z_min = z.max(), z.min()
 
     lig_cog = ligand.positions.mean(axis=0)
     lig_radius = np.max(np.linalg.norm(ligand.positions - lig_cog, axis=1))

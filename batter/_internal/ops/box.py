@@ -19,6 +19,7 @@ import MDAnalysis as mda
 from loguru import logger
 
 from batter.utils import run_with_log, tleap
+from batter.systemprep.helpers import bulk_dummy_position
 from batter.utils.builder_utils import get_buffer_z
 from batter.utils.lipid_hydrogen_repair import repair_lipid_hydrogen_geometry
 from batter._internal.parmed_compat import import_parmed
@@ -38,12 +39,6 @@ from batter._internal.ops.ring_repair import (
 )
 
 pmd = import_parmed()
-
-
-def _first_atom_position(atoms: mda.core.groups.AtomGroup) -> np.ndarray:
-    if atoms.n_atoms == 0:
-        raise ValueError("Cannot place DUM atom from an empty atom group.")
-    return np.asarray(atoms[0].position, dtype=float).copy()
 
 
 def _executable_path(command: str) -> str | None:
@@ -2786,6 +2781,105 @@ def _make_residues_nonsteric(
     structure.load_atom_info()
 
 
+def _insert_sdr_ligands(reference, ligand_name, additions):
+    """Insert copies immediately after both reference ligands, before any bath atoms."""
+    copies = [res for res in reference.residues if res.name == ligand_name]
+    if len(copies) != 2 or copies[1].idx != copies[0].idx + 1:
+        raise ValueError(
+            f"Expected two adjacent bound and bulk {ligand_name} residues in the SDR reference."
+        )
+    # Old SDR references may place DUM2 exactly on the first bulk atom. Even
+    # a zero-charge, zero-LJ site produces 0/0 in a direct-space pair kernel.
+    dummies = [r for r in reference.residues if r.name == "DUM"]
+    if len(dummies) >= 2:
+        from MDAnalysis.lib.distances import distance_array
+
+        coords = reference.coordinates
+        anchor = dummies[1].atoms[0].idx
+        bulk = coords[[a.idx for a in copies[1].atoms]]
+        if (
+            distance_array(coords[anchor : anchor + 1], bulk, box=reference.box).min()
+            < 0.01
+        ):
+            coords[anchor] = bulk_dummy_position(bulk)
+            reference.coordinates = coords
+    stop = copies[1].atoms[-1].idx + 1
+    solute = reference[:stop]
+    for ligand in additions:
+        solute += ligand
+    solute_size = len(solute.atoms)
+    if stop < len(reference.atoms):
+        solute += reference[stop:]
+    return solute, solute_size, copies[1].idx + 1
+
+
+def _replace_bulk_water_with_counterions(system, charge, ion_def, output):
+    """Replace distinct solvent molecules with monovalent counterions in the periodic bath."""
+    from MDAnalysis.lib.distances import capped_distance, distance_array
+    from MDAnalysis.lib.mdamath import box_volume
+
+    count = abs(charge)
+    if count == 0:
+        return 0
+    box = system.box
+    if box is None or not np.isfinite(box).all() or box_volume(box) <= 0:
+        raise ValueError(
+            "Charged RBFE assembly requires the equilibrated periodic cell."
+        )
+    xyz = system.coordinates
+    water_oxygens = [
+        atom
+        for atom in system.atoms
+        if _is_water_residue_name(atom.residue.name) and atom.atomic_number == 8
+    ]
+    oxy = np.array([a.idx for a in water_oxygens], dtype=int)
+    obstacles = [
+        a.idx
+        for a in system.atoms
+        if a.atomic_number > 1
+        and not _is_water_residue_name(a.residue.name)
+        and a.residue.name != "DUM"
+    ]
+    available = np.ones(len(oxy), dtype=bool)
+    cutoff = 10.0
+    if len(oxy) and obstacles:
+        close = capped_distance(
+            xyz[oxy],
+            xyz[obstacles],
+            cutoff,
+            box=box,
+            method="nsgrid",
+            return_distances=False,
+        )
+        available[close[:, 0]] = False
+    targets = []
+    for _ in range(count):
+        eligible = np.flatnonzero(available)
+        if not len(eligible):
+            raise ValueError(
+                "Insufficient bulk waters at least 10 Å from the solute, lipid, and other ions."
+            )
+        index = eligible[0]
+        targets.append(water_oxygens[index])
+        available[eligible] &= (
+            distance_array(xyz[oxy[index : index + 1]], xyz[oxy[eligible]], box=box)[0]
+            > cutoff
+        )
+    ion_name = ion_def[1] if charge > 0 else ion_def[0]
+    element = re.sub(r"[^a-zA-Z]", "", ion_name).title()
+    records = []
+    deleted = {a.residue.idx for a in targets}
+    for number, atom in enumerate(targets, 1):
+        x, y, z = xyz[atom.idx]
+        records.append(
+            f"HETATM{number:5d} {ion_name:<4} {ion_name:>3} I{number:4d}    "
+            f"{x:8.3f}{y:8.3f}{z:8.3f}  1.00  0.00          {element:>2}"
+        )
+    output.write_text("\n".join(records + ["END"]) + "\n")
+    system.strip([a.residue.idx in deleted for a in system.atoms])
+    return count
+
+
 def _create_box_d_abfe_diff_from_pre_fe(ctx: BuildContext) -> None:
     """
     Build ABFE_diff d by reusing pre_fe topology pieces and appending one
@@ -2828,8 +2922,8 @@ def _create_box_d_abfe_diff_from_pre_fe(ctx: BuildContext) -> None:
     _rename_parmed_residues(charge_ligand_p, [0], mol)
     _repair_parmed_molecule_table_for_combine(charge_ligand_p)
 
-    charge_ligand_index = len(vac_p.residues)
-    combined = vac_p + charge_ligand_p + other_part_p
+    combined, solute_atom_count, charge_ligand_index = _insert_sdr_ligands(vac_p, mol, [charge_ligand_p])
+    combined += other_part_p
     vac, _, combined = _split_structure_nonwater_then_water(combined)
     _rename_parmed_residues(combined, [charge_ligand_index], mol)
     _rename_parmed_residues(vac, [charge_ligand_index], mol)
@@ -2881,9 +2975,9 @@ def _create_box_d_abfe_diff_from_pre_fe(ctx: BuildContext) -> None:
     full_prmtop = run_parmed_hmr_if_enabled(sim.hmr, amber_dir, window_dir)
     merge_first_n_and_lipid_fragments_in_prmtop(
         full_prmtop,
-        6,
-        getattr(sim, "lipid_mol", []),
-        str(window_dir / "full_merged.prmtop"),
+        lipid_mol=getattr(sim, "lipid_mol", []),
+        output_path=str(window_dir / "full_merged.prmtop"),
+        solute_atom_count=solute_atom_count,
     )
 
 
@@ -3311,7 +3405,7 @@ def create_box(ctx: BuildContext) -> None:
             )
         ligand_residues = final_system.select_atoms(f"resname {mol}").residues
         if comp in {"z", "d"} and len(final_system_dum) > 1 and len(ligand_residues) > 1:
-            final_system_dum[1].position = _first_atom_position(ligand_residues[1].atoms)
+            final_system_dum[1].position = bulk_dummy_position(ligand_residues[1].atoms.positions)
         final_system_prot = final_system.select_atoms(_PROTEIN_WITH_TERMINAL_CAPS)
         final_system_others = final_system - final_system_prot - final_system_dum
         final_system_ligs = final_system.select_atoms(f"resname {mol}")
@@ -3897,10 +3991,14 @@ def create_box_x(ctx: BuildContext) -> None:
         str(window_dir / "alter_ligand_aligned_solvent.pdb"),
     )
     _repair_parmed_molecule_table_for_combine(alter_ligands_p_solvent)
-    combined = vac_p + alter_ligands_p_site + alter_ligands_p_solvent + other_part_p
+    combined, solute_atom_count, _ = _insert_sdr_ligands(
+        vac_p, res_ref, [alter_ligands_p_site, alter_ligands_p_solvent]
+    )
+    combined += other_part_p
 
-    # build the ion prmtop if exists
-    if os.path.exists(window_dir / "ions.pdb"):
+    # Both physical endpoints add exactly one active copy of the alternate ligand.
+    alternate_charge = _topology_net_charge(alter_ligands_p_site, "Alternate ligand")
+    if _replace_bulk_water_with_counterions(combined, alternate_charge, sim.ion_def, window_dir / "ions.pdb"):
         tleap_ion_txt = (window_dir / "tleap.in").read_text().splitlines()
         tleap_ion_txt += [
             "# ion topology",
@@ -3917,6 +4015,8 @@ def create_box_x(ctx: BuildContext) -> None:
             str(window_dir / "ions.prmtop"),
             str(window_dir / "ions.inpcrd"),
         )
+        if _topology_net_charge(ion_p, "Added counterions") != -alternate_charge:
+            raise ValueError("Ion topology does not neutralize the physical alternate ligand charge.")
         combined += ion_p
 
     vac, _, combined = _split_structure_nonwater_then_water(combined)
@@ -3967,9 +4067,9 @@ def create_box_x(ctx: BuildContext) -> None:
     full_prmtop = run_parmed_hmr_if_enabled(sim.hmr, amber_dir, window_dir)
     merge_first_n_and_lipid_fragments_in_prmtop(
         full_prmtop,
-        5,
-        lipid_mol,
-        str(window_dir / "full_merged.prmtop"),
+        lipid_mol=lipid_mol,
+        output_path=str(window_dir / "full_merged.prmtop"),
+        solute_atom_count=solute_atom_count,
     )
 
     # get mapping file

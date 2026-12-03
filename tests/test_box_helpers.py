@@ -81,23 +81,12 @@ def test_vacuum_launcher_topology_follows_hmr_setting(tmp_path, monkeypatch):
     assert all(atom.mass < 1.1 for atom in physical.atoms if atom.atomic_number == 1)
 
 
-def test_first_atom_position_uses_first_atom_not_center_of_mass(tmp_path: Path) -> None:
-    pdb = tmp_path / "lig.pdb"
-    pdb.write_text(
-        "".join(
-            [
-                _pdb_atom(1, "C1", "LIG", "A", 1, 1.0, 2.0, 3.0, "C"),
-                _pdb_atom(2, "C2", "LIG", "A", 1, 7.0, 8.0, 9.0, "C"),
-                "END\n",
-            ]
-        )
-    )
-    universe = mda.Universe(str(pdb))
-
-    np.testing.assert_allclose(
-        box._first_atom_position(universe.select_atoms("resname LIG")),
-        [1.0, 2.0, 3.0],
-    )
+@pytest.mark.parametrize("coordinates", [[[1, 2, 3]], [[1, 2, 3], [7, 8, 9]], [[1, 2, 3], [1.05, 2, 3]]])
+def test_bulk_dummy_retains_first_atom_anchor_without_coincidence(coordinates) -> None:
+    position = box.bulk_dummy_position(np.asarray(coordinates))
+    assert position[2] == coordinates[0][2]
+    assert np.linalg.norm(position - coordinates[0]) == pytest.approx(0.05)
+    assert np.linalg.norm(position - coordinates, axis=1).min() > 0.04
 
 
 def test_bulk_ligand_box_z_expands_to_maximum_plus_four(tmp_path: Path) -> None:
@@ -1999,3 +1988,95 @@ def test_capped_dssp_maps_complete_and_incomplete_residues_without_shifting(tmp_
     anchors = _dssp_filtered_candidates(u.select_atoms("protein and name CA"), [codes],
                                         min_structure_size=4, trim_structure_ends=0)
     assert anchors.resids.tolist() == [6, 7, 8, 9]
+
+
+def test_sdr_clearance_includes_both_membrane_leaflets(tmp_path: Path) -> None:
+    from batter.systemprep.helpers import get_sdr_dist
+
+    pdb = tmp_path / "complex.pdb"
+    atoms = [
+        ("ALA", "CA", 1.0),
+        ("LIG", "C", 4.0),
+        ("PC", "P", 19.0),
+        ("PC", "P", -15.0),
+    ]
+    pdb.write_text(
+        "\n".join(
+            _pdb_atom(i, name, res, "A", i, 0.0, 0.0, z, name[0])
+            for i, (res, name, z) in enumerate(atoms, 1)
+        )
+        + "\nEND\n"
+    )
+    shift, lz, _ = get_sdr_dist(pdb, "LIG", 10.0, environment_resnames=["PC"])
+    bulk_z = 4 + shift
+    assert bulk_z - 19 >= 10
+    assert -15 + lz - bulk_z >= 10
+
+
+def test_sdr_insert_keeps_terminal_copies_in_solute_span() -> None:
+    def fragment(names):
+        structure = pmd.Structure()
+        for idx, name in enumerate(names):
+            structure.add_atom(
+                pmd.Atom(name="C", atomic_number=6, mass=12.0), name, idx + 1
+            )
+        structure.coordinates = np.arange(3 * len(names)).reshape(-1, 3)
+        return structure
+
+    ref = fragment(["DUM", "DUM", "ALA", "ACE", "REF", "REF", "PC", "Cl-"])
+    alt = fragment(["ALT"])
+    combined, stop, alt_res = box._insert_sdr_ligands(ref, "REF", [alt, alt])
+    assert [r.name for r in combined.residues] == [
+        "DUM",
+        "DUM",
+        "ALA",
+        "ACE",
+        "REF",
+        "REF",
+        "ALT",
+        "ALT",
+        "PC",
+        "Cl-",
+    ]
+    assert (stop, alt_res) == (8, 6)
+    np.testing.assert_allclose(combined.coordinates[-2:], ref.coordinates[-2:])
+    ref.box = [40., 40., 40., 90., 90., 90.]
+    inherited = ref.coordinates
+    inherited[1] = inherited[5] + [40., 0., 0.]
+    ref.coordinates = inherited
+    corrected, _, _ = box._insert_sdr_ligands(ref, "REF", [alt])
+    assert np.linalg.norm(corrected.coordinates[1] - corrected.coordinates[5]) == pytest.approx(0.05)
+    np.testing.assert_allclose(corrected.coordinates[2:6], inherited[2:6])
+    with pytest.raises(ValueError, match="two adjacent"):
+        box._insert_sdr_ligands(fragment(["REF", "PC", "REF"]), "REF", [alt])
+
+
+def test_rbfe_counterion_replaces_whole_distinct_bulk_waters_periodically(
+    tmp_path: Path,
+) -> None:
+    system = pmd.Structure()
+    system.add_atom(pmd.Atom(name="C", atomic_number=6, mass=12.0), "LIG", 1)
+    positions = [[0.1, 10.0, 10.0]]
+    for idx, x in enumerate([39.9, 14.0, 15.0, 26.0]):
+        for atom, z, delta in [
+            ("O", 8, 0.0),
+            ("H1", 1, 0.3),
+            ("H2", 1, -0.3),
+            ("EP", 0, 0.1),
+        ]:
+            system.add_atom(pmd.Atom(name=atom, atomic_number=z), "WAT", idx + 2)
+            positions.append([x, 10.0 + delta, 10.0])
+    system.coordinates = np.array(positions)
+    system.box = [40.0, 40.0, 40.0, 90.0, 90.0, 90.0]
+    output = tmp_path / "ions.pdb"
+    assert (
+        box._replace_bulk_water_with_counterions(system, 2, ["Na+", "Cl-"], output) == 2
+    )
+    written = mda.Universe(str(output)).atoms
+    np.testing.assert_allclose(written.positions[:, 0], [14.0, 26.0])
+    assert list(written.resnames) == ["Cl-", "Cl-"]
+    waters = [r for r in system.residues if r.name == "WAT"]
+    assert [len(r.atoms) for r in waters] == [4, 4]
+    np.testing.assert_allclose([r.atoms[0].xx for r in waters], [39.9, 15.0])
+    with pytest.raises(ValueError, match="Insufficient bulk waters"):
+        box._replace_bulk_water_with_counterions(system, 2, ["Na+", "Cl-"], output)
