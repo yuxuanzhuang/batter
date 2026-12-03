@@ -124,12 +124,12 @@ if [[ $only_eq -eq 1 ]]; then
         fi
         check_sim_failure "RBFE minimization seed" "$log_file" mini.in.rst7
     fi
-    if [[ $check_sdr_minimum == 1 && ! -s eq.rst7 ]]; then
-        python amber_controls.py minimum mini.in.out mini.in || mark_failed_and_exit "[ERROR] SDR endpoint minimization failed before lambda seeding."
-    fi
     # run one long equilbration with dynamically changed lambda value
     seed_eq_ran=0
     if ! should_skip_eq_step "RBFE equilibration seed" "eq.rst7"; then
+        if [[ $check_sdr_minimum == 1 ]]; then
+            python amber_controls.py minimum mini.in.out mini.in || mark_failed_and_exit "[ERROR] SDR endpoint minimization failed before lambda seeding."
+        fi
         require_nonempty_file_or_attempt_fail "mini.in.rst7" "[ERROR] Missing mini.in.rst7; cannot continue to RBFE equilibration seed."
         print_and_run "$PMEMD_EXEC -O -i eq.in -p $PRMTOP_MERGED -c mini.in.rst7 -o eq.out -r eq.rst7 -x eq.nc -ref mini.in.rst7 >> \"$log_file\" 2>&1"
         check_sim_failure "Equilibration for window $i" "$log_file" eq.rst7

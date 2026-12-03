@@ -1380,3 +1380,39 @@ exit 0
     assert "Current completed production time: 2000 ps / 4000.000000 ps" in result.stdout
     assert (work / "production-start.ps").read_text().strip() == "8.0000000E+01"
     assert (work / "run_steps.txt").read_text().strip() == "2000000"
+
+
+@pytest.mark.parametrize(
+    "template, prior_stages, invalid_restart, minimum",
+    [
+        ("run-local.bash", ("mini", "mini2"), "eqnpt_pre.rst7", "mini_eq"),
+        ("run-local-rbfe.bash", ("mini.in",), "eq.rst7", "mini"),
+    ],
+)
+def test_sdr_resume_validates_minimum_before_replacing_corrupt_seed(
+    tmp_path, template, prior_stages, invalid_restart, minimum,
+):
+    root = Path(__file__).resolve().parents[1] / "batter"
+    templates = root / "_internal/templates/run_files_orig"
+    runner = (templates / template).read_text().replace(
+        "check_sdr_minimum=0", "check_sdr_minimum=1",
+    )
+    (tmp_path / "run-local.bash").write_text(runner)
+    (tmp_path / "check_run.bash").write_text((templates / "check_run.bash").read_text())
+    (tmp_path / "amber_controls.py").write_text((root / "utils/amber_controls.py").read_text())
+    for stage in prior_stages:
+        (tmp_path / f"{stage}.rst7").write_text(_restart_text("0.0"))
+    (tmp_path / invalid_restart).write_text("Truncated Amber restart\n")
+    (tmp_path / f"{minimum}.in").write_text("&cntrl drms=0.239005736, /\n")
+    (tmp_path / f"{prior_stages[-1]}.out").write_text(
+        "FINAL RESULTS\nNSTEP ENERGY RMS GMAX NAME NUMBER\n"
+        "  200 -10000.0 15.0 100.0 CA 1\n"
+    )
+    launched = tmp_path / "launched"
+    engine = tmp_path / "engine"
+    _write_stub_exe(engine, f"#!/bin/sh\ntouch '{launched}'\nexit 1\n")
+    env = {**os.environ, "ONLY_EQ": "1", "PMEMD_EXEC": str(engine), "PMEMD_CPU_EXEC": str(engine)}
+    result = subprocess.run(["bash", "run-local.bash"], cwd=tmp_path, env=env, text=True, capture_output=True)
+    assert result.returncode != 0
+    assert "SDR" in result.stdout and "minimization failed before" in result.stdout
+    assert not launched.exists()

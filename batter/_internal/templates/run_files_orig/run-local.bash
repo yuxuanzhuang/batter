@@ -197,10 +197,10 @@ if [[ $only_eq -eq 1 ]]; then
         check_sim_failure "Minimization 2" "$log_file" mini2.rst7 mini.rst7 "$retry"
     fi
 
-    if [[ $check_sdr_minimum == 1 && ! -s eqnpt_pre.rst7 ]]; then
-        python amber_controls.py minimum mini2.out mini_eq.in || mark_failed_and_exit "[ERROR] SDR scaffold minimization failed before dynamics."
-    fi
     if ! should_skip_eq_step "Pre equilibration" "eqnpt_pre.rst7"; then
+        if [[ $check_sdr_minimum == 1 ]]; then
+            python amber_controls.py minimum mini2.out mini_eq.in || mark_failed_and_exit "[ERROR] SDR scaffold minimization failed before dynamics."
+        fi
         require_nonempty_file_or_attempt_fail "mini2.rst7" "[ERROR] Missing mini2.rst7; cannot continue to Pre equilibration."
         # Equilibration with protein and lipid restrained
         # this is to equilibrate the density of water
@@ -261,12 +261,12 @@ if [[ $only_eq -eq 1 ]]; then
             fi
             check_sim_failure "Minimization for FEP" "$log_file" mini.in.rst7
         fi
-        if [[ $check_sdr_minimum == 1 && ! -s eq.rst7 ]]; then
-            python amber_controls.py minimum mini.in.out mini.in || mark_failed_and_exit "[ERROR] SDR endpoint minimization failed before lambda seeding."
-        fi
 
         seed_eq_ran=0
         if ! should_skip_eq_step "Equilibration for window seeds" "eq.rst7"; then
+            if [[ $check_sdr_minimum == 1 ]]; then
+                python amber_controls.py minimum mini.in.out mini.in || mark_failed_and_exit "[ERROR] SDR endpoint minimization failed before lambda seeding."
+            fi
             require_nonempty_file_or_attempt_fail "mini.in.rst7" "[ERROR] Missing mini.in.rst7; cannot continue to window-seed equilibration."
             # run one long equilbration with dynamically changed lambda value
             print_and_run "$PMEMD_EXEC $PMEMD_GPU_FLAGS -O -i eq.in -p $PRMTOP_MERGED -c mini.in.rst7 -o eq.out -r eq.rst7 -x eq.nc -ref mini.in.rst7 >> \"$log_file\" 2>&1"
