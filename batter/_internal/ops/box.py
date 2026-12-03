@@ -2833,13 +2833,7 @@ def _create_box_d_abfe_diff_from_pre_fe(ctx: BuildContext) -> None:
     u_full.atoms.write(str(window_dir / "full.pdb"))
     u_vac.atoms.write(str(window_dir / "vac_orig.pdb"))
 
-    run_parmed_hmr_if_enabled(sim.hmr, amber_dir, window_dir)
-    hmr_enabled = str(getattr(sim, "hmr", "no")).lower() == "yes"
-    full_prmtop = (
-        str(window_dir / "full.hmr.prmtop")
-        if hmr_enabled
-        else str(window_dir / "full.prmtop")
-    )
+    full_prmtop = run_parmed_hmr_if_enabled(sim.hmr, amber_dir, window_dir)
     merge_first_n_and_lipid_fragments_in_prmtop(
         full_prmtop,
         6,
@@ -3795,8 +3789,7 @@ def create_box(ctx: BuildContext) -> None:
     u_full.atoms.write(str(window_dir / "full.pdb"))
     u_vac.atoms.write(str(window_dir / "vac_orig.pdb"))
 
-    run_parmed_hmr_if_enabled(sim.hmr, amber_dir, window_dir)
-    full_prmtop = str(window_dir / "full.prmtop") if not sim.hmr else str(window_dir / "full.hmr.prmtop")
+    full_prmtop = run_parmed_hmr_if_enabled(sim.hmr, amber_dir, window_dir)
     # merge DUM + DUM + PROT plus all ligand copies before applying AMBER masks.
     merge_molecule_count = 7 if comp == "d" and dec_method == "sdr" else 6
     merge_first_n_and_lipid_fragments_in_prmtop(
@@ -3963,8 +3956,7 @@ def create_box_x(ctx: BuildContext) -> None:
 
     u_full.atoms.write(str(window_dir / "full.pdb"))
 
-    run_parmed_hmr_if_enabled(sim.hmr, amber_dir, window_dir)
-    full_prmtop = str(window_dir / "full.prmtop") if not sim.hmr else str(window_dir / "full.hmr.prmtop")
+    full_prmtop = run_parmed_hmr_if_enabled(sim.hmr, amber_dir, window_dir)
     merge_first_n_and_lipid_fragments_in_prmtop(
         full_prmtop,
         5,
@@ -4307,8 +4299,7 @@ def create_box_y(ctx: BuildContext) -> None:
     vac.save(str(window_dir / "vac.inpcrd"), overwrite=True)
     vac.save(str(window_dir / "vac.pdb"), overwrite=True)
 
-    run_parmed_hmr_if_enabled(sim.hmr, amber_dir, window_dir)
-    full_prmtop = str(window_dir / "full.prmtop") if not sim.hmr else str(window_dir / "full.hmr.prmtop")
+    full_prmtop = run_parmed_hmr_if_enabled(sim.hmr, amber_dir, window_dir)
     # Ligand-only solvent boxes have no receptor/lipid fragments to merge,
     # but run-file generation consistently targets ``full_merged.prmtop``.
     # Preserve the topology (including HMR when requested) under that common
@@ -4389,6 +4380,6 @@ def create_box_m(ctx: BuildContext) -> None:
     _cp(window_dir / "vac.prmtop", window_dir / "full.prmtop")
     _cp(window_dir / "vac.inpcrd", window_dir / "full.inpcrd")
     
-    run_parmed_hmr_if_enabled(sim.hmr, amber_dir, window_dir)
-    full_prmtop = str(window_dir / "full.prmtop") if not sim.hmr else str(window_dir / "full.hmr.prmtop")
+    full_prmtop = run_parmed_hmr_if_enabled(sim.hmr, amber_dir, window_dir)
+    shutil.copy2(full_prmtop, window_dir / "full_merged.prmtop")
     return

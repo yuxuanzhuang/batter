@@ -59,6 +59,20 @@ def is_apo_ligand_path(path: Any) -> bool:
     return False
 
 
+def validate_lambda_schedule(values: list[float]) -> list[float]:
+    """Validate coupling parameters as represented in BATTER's Amber inputs."""
+    if any(not 0.0 <= value <= 1.0 for value in values):
+        raise ValueError("Lambda values must be finite and in [0, 1].")
+    # Amber consumes five-decimal inputs, then reports MBAR labels to four decimals.
+    input_values = [round(value, 5) for value in values]
+    rendered = [round(value, 4) for value in input_values]
+    if any(left >= right for left, right in zip(rendered, rendered[1:])):
+        raise ValueError(
+            "Lambda values must be distinct and in ascending order at Amber MBAR output precision."
+        )
+    return values
+
+
 def coerce_yes_no(value: Any) -> str | None:
     """
     Normalize boolean-like values into ``\"yes\"`` or ``\"no\"``.

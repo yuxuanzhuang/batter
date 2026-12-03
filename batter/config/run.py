@@ -17,6 +17,7 @@ from batter.config.utils import (
     is_apo_ligand_value,
     normalize_optional_path,
     sanitize_user_ligand_name,
+    validate_lambda_schedule,
 )
 
 # ----------------------------- SLURM ---------------------------------
@@ -467,6 +468,10 @@ class FESimArgs(BaseModel):
         default_factory=RemdArgs,
         description="Replica-exchange MD controls (nstlim).",
     )
+    dd_solvent_restraint: Literal["none", "legacy_all_atoms"] = Field(
+        "none",
+        description="Solvent ligand positional restraint during traditional DD f/w production.",
+    )
     rocklin_correction: Literal["yes", "no"] = Field(
         "no",
         description="Apply Rocklin correction during analysis.",
@@ -714,10 +719,13 @@ class FESimArgs(BaseModel):
     @field_validator("lambdas")
     @classmethod
     def _validate_lambdas(cls, v: List[float]) -> List[float]:
-        if not v:
-            return v
-        if any(left > right for left, right in zip(v, v[1:])):
-            raise ValueError("Lambda values must be in ascending order.")
+        return validate_lambda_schedule(v)
+
+    @field_validator("component_lambdas")
+    @classmethod
+    def _validate_component_lambdas(cls, v: Dict[str, List[float]]) -> Dict[str, List[float]]:
+        for values in v.values():
+            validate_lambda_schedule(values)
         return v
 
     @field_validator(
@@ -760,7 +768,12 @@ class FESimArgs(BaseModel):
             comp = m.group(1)
             comp_map.setdefault(comp, _parse_lambda_value(payload.pop(key)))
 
-        payload["component_lambdas"] = comp_map
+        if "lambdas" in payload and isinstance(payload["lambdas"], str):
+            payload["lambdas"] = _parse_lambda_value(payload["lambdas"])
+        payload["component_lambdas"] = {
+            comp: _parse_lambda_value(values) if isinstance(values, str) else values
+            for comp, values in comp_map.items()
+        }
         return payload
 
     @model_validator(mode="before")

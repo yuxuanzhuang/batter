@@ -31,6 +31,7 @@ from batter._internal.ops.fe_defaults import (
 from batter._internal.ops.helpers import format_ranges
 from batter._internal.ops.remd import patch_mdin_file
 from batter.systemprep import non_loop_dssp_indices
+from batter.utils.slurm_templates import atomic_write_text
 
 pmd = import_parmed()
 from parmed.amber.mask import AmberMask
@@ -402,8 +403,8 @@ def _select_counterion_subset(
     )
 
 
-def _build_co_alchemical_ion_manifest(ctx: BuildContext) -> dict[str, Any]:
-    """Select and validate an opposite-charge co-alchemical ion for DD z/y."""
+def _co_alchemical_ion_inputs(ctx: BuildContext) -> dict[str, Any]:
+    """Identify the actual topology, coordinates and ion names for this window."""
     window_dir = ctx.window_dir
     topology_path = next(
         (
@@ -423,6 +424,24 @@ def _build_co_alchemical_ion_manifest(ctx: BuildContext) -> dict[str, Any]:
             f"(or full.prmtop) in {window_dir}."
         )
 
+    return {
+        "topology": topology_path.name,
+        "pdb": pdb_path.name,
+        "topology_sha256": _file_sha256(topology_path),
+        "pdb_sha256": _file_sha256(pdb_path),
+        "ion_settings": [
+            _normalized_ion_token(getattr(ctx.sim, "cation", None)),
+            _normalized_ion_token(getattr(ctx.sim, "anion", None)),
+            *[_normalized_ion_token(v) for v in (getattr(ctx.sim, "ion_def", []) or [])[:2]],
+        ],
+    }
+
+
+def _build_co_alchemical_ion_manifest(ctx: BuildContext, inputs: dict[str, Any]) -> dict[str, Any]:
+    """Select and validate an opposite-charge co-alchemical ion for DD z/y."""
+    window_dir = ctx.window_dir
+    topology_path = window_dir / inputs["topology"]
+    pdb_path = window_dir / inputs["pdb"]
     parm = pmd.load_file(topology_path.as_posix())
     universe = mda.Universe(pdb_path.as_posix())
     if len(parm.atoms) != universe.atoms.n_atoms:
@@ -464,8 +483,7 @@ def _build_co_alchemical_ion_manifest(ctx: BuildContext) -> dict[str, Any]:
         "ligand_charge": ligand_charge,
         "ligand_charge_raw": ligand_charge_raw,
         "system_charge_raw": system_charge_raw,
-        "topology": topology_path.name,
-        "pdb": pdb_path.name,
+        **inputs,
         "topology_size_bytes": topology_path.stat().st_size,
         "pdb_size_bytes": pdb_path.stat().st_size,
         "topology_atom_count": len(parm.atoms),
@@ -756,12 +774,39 @@ def _co_alchemical_ion_selection(ctx: BuildContext) -> dict[str, Any] | None:
         return None
 
     manifest_path = ctx.window_dir / CO_ALCHEMICAL_ION_MANIFEST
-    if ctx.win != -1 and manifest_path.exists():
-        manifest = json.loads(manifest_path.read_text())
+    inputs = _co_alchemical_ion_inputs(ctx)
+    cached = None
+    if ctx.win != -1 and manifest_path.is_file():
+        cached = json.loads(manifest_path.read_text())
+        _validate_co_alchemical_ion_manifest(ctx, cached, manifest_path)
+    if cached is not None and all(cached.get(key) == value for key, value in inputs.items()):
+        manifest = cached
     else:
-        manifest = _build_co_alchemical_ion_manifest(ctx)
-        manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
-    _validate_co_alchemical_ion_manifest(ctx, manifest, manifest_path)
+        manifest = _build_co_alchemical_ion_manifest(ctx, inputs)
+        if cached is not None:
+            # A rigid translation may change every coordinate without changing the
+            # physical ion selection. Older manifests also lack content hashes.
+            # Recompute in both cases, keeping the scaffold Hamiltonian fixed.
+            def ion_charges_by_group(record):
+                return {
+                    tuple(sorted(ion["atom_indices"])): ion["integer_charge"]
+                    for ion in record["selected_ions"]
+                }
+
+            if (
+                cached["ligand_charge"] != manifest["ligand_charge"]
+                or ion_charges_by_group(cached) != ion_charges_by_group(manifest)
+                or _normalized_ion_token(cached.get("configured_counterion"))
+                != _normalized_ion_token(manifest.get("configured_counterion"))
+            ):
+                raise ValueError(
+                    f"Co-alchemical ion selection differs from the scaffold in {manifest_path}: "
+                    f"{cached['selected_atom_mask']!r} at charge {cached['selected_charge']} "
+                    f"versus {manifest['selected_atom_mask']!r} at charge {manifest['selected_charge']}. "
+                    "Rebuild the component scaffold and its windows together."
+                )
+        _validate_co_alchemical_ion_manifest(ctx, manifest, manifest_path)
+        atomic_write_text(manifest_path, json.dumps(manifest, indent=2) + "\n")
 
     if not bool(manifest.get("required")):
         return None
@@ -870,8 +915,7 @@ def _enable_cartesian_restraint_component(
     mdin_path.write_text("".join(out))
 
 
-def _ensure_ntr_enabled(mdin_path: Path) -> None:
-    text = mdin_path.read_text()
+def _with_ntr_enabled(text: str, mdin_path: Path) -> str:
     text, count = re.subn(
         r"(?m)^(\s*)ntr\s*=\s*\d+\s*,?",
         r"\1ntr = 1,",
@@ -887,7 +931,11 @@ def _ensure_ntr_enabled(mdin_path: Path) -> None:
         )
     if count != 1:
         raise ValueError(f"Could not enable ntr in {mdin_path}.")
-    mdin_path.write_text(text)
+    return text
+
+
+def _ensure_ntr_enabled(mdin_path: Path) -> None:
+    mdin_path.write_text(_with_ntr_enabled(mdin_path.read_text(), mdin_path))
 
 
 def _co_alchemical_restraint_groups(
@@ -1022,59 +1070,14 @@ def _resolve_non_loop_mask(ctx: BuildContext, shift: int) -> str:
     return f':{mask_ranges}'
 
 
-def _patch_restraint_block(
-    text: str, new_mask_component: str, force_const: float
-) -> str:
-    """
-    Idempotently enable ntr=1, merge/append restraintmask with new_mask_component,
-    and set restraint_wt. If mask already present, replace the appended part.
-    """
-    lines = text.splitlines(True)
-    out = []
-    seen_mask = False
-    for line in lines:
-        if re.search(r"\bntr\s*=", line):
-            line = re.sub(r"\bntr\s*=\s*\d+", "  ntr = 1", line)
-        elif re.search(r"\brestraintmask\s*=", line):
-            m = re.search(r'restraintmask\s*=\s*["\']([^"\']*)["\']', line)
-            base_mask = m.group(1).strip() if m else ""
-            # drop any previously appended “| ((:... ) & @CA)” chunk to stay idempotent
-            base_mask = re.sub(
-                r"\|\s*\(\s*\(:[^)]*\)\s*&\s*@CA\s*\)\s*", "", base_mask
-            ).strip()
-            mask = (
-                f"({base_mask}) | ({new_mask_component})"
-                if base_mask
-                else new_mask_component
-            )
-            if len(mask) > 256:
-                logger.debug(
-                    "[restraintmask] Mask exceeds 256 chars; will attempt legacy-group conversion."
-                )
-            line = f'  restraintmask = "{mask}",\n'
-            seen_mask = True
-        elif re.search(r"\brestraint_wt\s*=", line):
-            line = re.sub(
-                r"\brestraint_wt\s*=\s*[\d.]+", f" restraint_wt = {force_const}", line
-            )
-        out.append(line)
-
-    if not seen_mask:
-        out.append(f'\n  restraintmask = "{new_mask_component}",\n')
-        out.append(f"  restraint_wt   = {force_const},\n")
-
-    return "".join(out)
-
-
 def _format_restraint_weight(value: str | float) -> str:
     if isinstance(value, str):
         value = value.strip().rstrip(",")
     try:
-        num = float(value)
+        num = float(str(value).replace("D", "E").replace("d", "e"))
     except Exception:
         return str(value)
-    text = f"{num:.6f}"
-    return text.rstrip("0").rstrip(".") if "." in text else text
+    return format(num, ".15g")
 
 
 def _legacy_positional_group_lines(
@@ -1099,21 +1102,45 @@ def _legacy_positional_group_lines(
 
 
 def _convert_restraintmask_to_legacy_group_block(
-    prmtop_path: Path, maskstr: str, restraint_wt: str | float, title: str
+    prmtop_path: Path,
+    maskstr: str,
+    restraint_wt: str | float,
+    title: str,
+    extra_restraint: tuple[str, float] | None = None,
+    additional_groups: Sequence[tuple[str, float, Sequence[int]]] = (),
 ) -> list[str]:
     parm = pmd.load_file(prmtop_path.as_posix())
-    sel = AmberMask(parm, maskstr).Selection()
-    indices = [i + 1 for i, flag in enumerate(sel) if flag > 0]
-    ranges = _merge_consecutive(indices)
-    selected_count = len(indices)
-    range_count = sum(end - start + 1 for start, end in ranges)
-    if selected_count != range_count:
-        raise ValueError(
-            f"Selection size mismatch: selected={selected_count} vs ranges={range_count}"
-        )
-    out = _legacy_positional_group_lines(title, restraint_wt, indices)
-    out.append("END")
-    return out
+
+    def selected_indices(mask: str) -> set[int]:
+        indices = set(AmberMask(parm, mask).Selected())
+        if not indices:
+            raise ValueError(f"Restraint mask {mask!r} selects no atoms in {prmtop_path}.")
+        return {index + 1 for index in indices}
+
+    base = selected_indices(maskstr) if maskstr else set()
+    for _, _, indices in additional_groups:
+        base.difference_update(indices)
+    groups = []
+    if extra_restraint is not None:
+        extra_mask, extra_weight = extra_restraint
+        selected = selected_indices(extra_mask)
+        base.difference_update(selected)
+        for group_title, group_weight, indices in additional_groups:
+            if selected.intersection(indices) and extra_weight != group_weight:
+                raise ValueError(
+                    f"Extra positional restraint overlaps {group_title!r} at a different weight."
+                )
+            selected.difference_update(indices)
+        if selected:
+            groups.extend(
+                _legacy_positional_group_lines(
+                    "Extra positional restraint", extra_weight, sorted(selected)
+                )
+            )
+    if base:
+        groups = _legacy_positional_group_lines(title, restraint_wt, sorted(base)) + groups
+    groups.append("END")
+    return groups
 
 
 def _find_prmtop_for_masks(work_dir: Path) -> Optional[Path]:
@@ -1139,6 +1166,7 @@ def _apply_restraintmask_length_limit(
     cache_tag: Optional[str] = None,
     cache_master: bool = False,
     max_mask_chars: Optional[int] = None,
+    extra_restraint: tuple[str, float] | None = None,
     additional_groups: Sequence[tuple[str, float, Sequence[int]]] = (),
 ) -> None:
     """Convert restraintmask input to legacy AMBER GROUP input when possible.
@@ -1150,27 +1178,32 @@ def _apply_restraintmask_length_limit(
         return
     text = mdin_path.read_text()
     mask = None
-    mask_lines_removed = False
     lines = text.splitlines(True)
     out_lines: List[str] = []
     for line in lines:
         m = re.search(r'restraintmask\s*=\s*["\']([^"\']*)["\']', line)
         if m:
             mask = m.group(1).strip()
-            mask_lines_removed = True
             continue
         out_lines.append(line)
 
-    if not mask and not additional_groups:
+    if not mask and not additional_groups and not extra_restraint:
         return
 
     if (
         mask
         and not additional_groups
+        and not extra_restraint
         and max_mask_chars is not None
         and len(mask) <= max_mask_chars
     ):
         return
+
+    if extra_restraint is not None:
+        # An explicit selection must not activate a template mask disabled by ntr=0.
+        if re.search(r"(?im)^\s*ntr\s*=\s*0\b", text):
+            mask = ""
+        out_lines = [_with_ntr_enabled("".join(out_lines), mdin_path)]
 
     cache_path = None
     group_signature = [
@@ -1182,20 +1215,26 @@ def _apply_restraintmask_length_limit(
         for group_title, group_weight, group_indices in additional_groups
     ]
     wt_match = re.search(
-        r"\brestraint_wt\s*=\s*([0-9.+-eEdD]+)", text, flags=re.IGNORECASE
+        r"\brestraint_wt\s*=\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[EeDd][+-]?\d+)?)", text, flags=re.IGNORECASE
     )
     restraint_wt = wt_match.group(1) if wt_match else "0.0"
-    hash_payload = json.dumps(
-        {
-            "mask": mask or "",
-            "restraint_wt": restraint_wt,
-            "title": title,
-            "additional_groups": group_signature,
-        },
-        sort_keys=True,
-    )
-    mask_hash = hashlib.sha1(hash_payload.encode("utf-8")).hexdigest()
     if cache_dir is not None and cache_tag:
+        topology_hash = (
+            _file_sha256(prmtop_path)
+            if prmtop_path is not None and prmtop_path.is_file() else None
+        )
+        hash_payload = json.dumps(
+            {
+                "mask": mask or "",
+                "topology": topology_hash,
+                "extra_restraint": extra_restraint,
+                "restraint_wt": restraint_wt,
+                "title": title,
+                "additional_groups": group_signature,
+            },
+            sort_keys=True,
+        )
+        mask_hash = hashlib.sha1(hash_payload.encode("utf-8")).hexdigest()
         cache_dir.mkdir(parents=True, exist_ok=True)
         cache_path = cache_dir / f"{cache_tag}.legacy_restraint"
 
@@ -1221,12 +1260,12 @@ def _apply_restraintmask_length_limit(
                 mdin_path.name,
             )
 
-    if mask and (prmtop_path is None or not prmtop_path.exists()):
+    if (mask or extra_restraint) and (prmtop_path is None or not prmtop_path.exists()):
         message = (
             f"[restraintmask] No prmtop found for {mdin_path.name}; "
             "leaving restraintmask as-is."
         )
-        if additional_groups:
+        if additional_groups or extra_restraint:
             raise FileNotFoundError(message)
         logger.warning(
             message
@@ -1234,14 +1273,14 @@ def _apply_restraintmask_length_limit(
         return
 
     block: list[str] = []
-    if mask:
+    if mask or extra_restraint:
         try:
             assert prmtop_path is not None
             block = _convert_restraintmask_to_legacy_group_block(
-                prmtop_path, mask, restraint_wt, title
+                prmtop_path, mask or "", restraint_wt, title, extra_restraint, additional_groups
             )
         except Exception as exc:
-            if additional_groups:
+            if additional_groups or extra_restraint:
                 raise ValueError(
                     f"Failed to convert restraint mask for {mdin_path}: {exc}"
                 ) from exc
@@ -1262,9 +1301,6 @@ def _apply_restraintmask_length_limit(
                 )
             )
         block.append("END")
-
-    if not mask_lines_removed:
-        return
 
     new_text = "".join(out_lines)
     if not new_text.endswith("\n"):
@@ -1544,17 +1580,12 @@ def _rbfe_handoff_restraint_mask(
     return _combine_handoff_masks(masks)
 
 
-_FE_HANDOFF_INDEX_CACHE_SCHEMA = 1
+_FE_HANDOFF_INDEX_CACHE_SCHEMA = 2
 
 
-def _fe_handoff_topology_signature(topology_path: Path) -> dict[str, int | str]:
-    """Return the stable metadata shared by copies of one window topology."""
-    stat = topology_path.stat()
-    return {
-        "name": topology_path.name,
-        "size": int(stat.st_size),
-        "mtime_ns": int(stat.st_mtime_ns),
-    }
+def _file_sha256(path: Path) -> str:
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
 
 
 def _positive_index_list(value: object) -> list[int] | None:
@@ -1580,9 +1611,9 @@ def _fe_handoff_atom_indices(
     A solvated Amber topology can take several seconds and hundreds of MB to
     parse.  All lambda windows receive byte-identical topology copies, so keep
     only the small derived index lists on disk and validate them against the
-    copied topology's size/mtime before reuse.
+    copied topology's content before reuse.
     """
-    signature = _fe_handoff_topology_signature(topology_path)
+    signature = _file_sha256(topology_path) if cache_dir is not None else None
     cache_path: Path | None = None
     if cache_dir is not None:
         mask_hash = hashlib.sha1(restraint_mask.encode("utf-8")).hexdigest()
@@ -1882,50 +1913,31 @@ def _maybe_extra_mask(
     if not extra_sel:
         return None, 0.0
 
-    if ctx.win != -1:
-        # load from window -1 dir
-        res_json = ctx.equil_dir / "extra_restraints.json"
-        if not os.path.exists(res_json):
-            raise FileNotFoundError(
-                f"Missing extra_restraints.json in equil dir: {res_json}"
-            )
-        with open(res_json, "rt") as f:
-            data = json.load(f)
-        return data.get("mask"), data.get("force_const", 10.0)
-
     force_const = float(extra.get("extra_restraint_fc", 10.0))
+    if not np.isfinite(force_const) or force_const < 0.0:
+        raise ValueError("extra_restraint_fc must be finite and non-negative.")
 
     ref_pdb = work / "full.pdb"
 
     if not ref_pdb.exists():
-        logger.warning(f"[extra_restraints] Missing reference PDB: {ref_pdb}; skip.")
-        return None, force_const
+        raise FileNotFoundError(f"Missing reference PDB for extra_restraints: {ref_pdb}")
 
     u = mda.Universe(str(ref_pdb))
     sel = u.select_atoms(f"({extra_sel})")
     if len(sel) == 0:
-        logger.warning(
-            f"[extra_restraints] 0 atoms selected for '({extra_sel})'; skip."
-        )
-        return None, force_const
+        raise ValueError(f"extra_restraints {extra_sel!r} selects no atoms in {ref_pdb}.")
 
     atom_indices = [int(idx) + 1 for idx in sel.indices]
     mask_ranges = format_ranges(atom_indices)
-    if not mask_ranges:
-        logger.warning("[extra_restraints] No atom indices in selected atoms; skip.")
-        return None, force_const
 
     mask = f"@{mask_ranges}"
     # save as json
-    json.dump(
-        {
-            "mask": mask,
-            "force_const": force_const,
-            "selection": str(extra_sel),
-            "source": str(ref_pdb),
-        },
-        (work / "extra_restraints.json").open("wt"),
-    )
+    (work / "extra_restraints.json").write_text(json.dumps({
+        "mask": mask,
+        "force_const": force_const,
+        "selection": str(extra_sel),
+        "source": str(ref_pdb),
+    }))
     logger.debug(f"[extra_restraints] Mask: {mask} (wt={force_const})")
     return mask, force_const
 
@@ -2339,18 +2351,15 @@ def write_sim_files(ctx: BuildContext, *, infe: bool) -> None:
         .replace("disang_file", "disang")
     )
 
-    if extra_mask:
-        try:
-            text = _patch_restraint_block(text, extra_mask, extra_fc)
-        except Exception as e:
-            logger.warning(f"[extra_restraints] Could not patch mdin-template: {e}")
-
     # Prepend total eq steps marker for runtime scripts (comment starts with '!')
     text = f"! total_steps={total_steps}\n{text}"
     (work / "mdin-template").write_text(text)
 
     prmtop_for_masks = _find_prmtop_for_masks(work)
-    _apply_restraintmask_length_limit(work / "mdin-template", prmtop_for_masks)
+    _apply_restraintmask_length_limit(
+        work / "mdin-template", prmtop_for_masks,
+        extra_restraint=(extra_mask, extra_fc) if extra_mask else None,
+    )
     _apply_restraintmask_length_limit(work / "eqnpt0.in", prmtop_for_masks)
     _apply_restraintmask_length_limit(work / "eqnpt.in", prmtop_for_masks)
     _apply_restraintmask_length_limit(work / "eqnpt_eq.in", prmtop_for_masks)
@@ -2527,18 +2536,12 @@ def _sim_files_d_sdr_charge_transfer(
         mdin.write(" /\n")
         _write_cmass_dump_block(mdin, istep1=int(ntwx))
 
-    if extra_mask:
-        try:
-            content = mdin_template.read_text()
-            content = _patch_restraint_block(content, extra_mask, extra_fc)
-            mdin_template.write_text(content)
-        except Exception as e:
-            logger.warning(f"[extra_restraints] Could not patch mdin-template: {e}")
     _apply_restraintmask_length_limit(
         mdin_template,
         prmtop_for_masks,
         cache_dir=cache_dir,
         cache_tag=f"{comp}-mdin-template",
+        extra_restraint=(extra_mask, extra_fc) if extra_mask else None,
         cache_master=cache_master,
     )
 
@@ -2661,6 +2664,7 @@ def sim_files_dd(ctx: BuildContext, lambdas: Sequence[float]) -> None:
     cache_dir = windows_dir.parent / ".restraintmask_cache"
     cache_master = win == -1
     non_loop_mask = _resolve_non_loop_mask(ctx, shift=2) if bound_leg else ""
+    extra_mask, extra_fc = _maybe_extra_mask(ctx, windows_dir) if bound_leg else (None, 0.0)
 
     def render_dynamic_input(
         destination: Path,
@@ -2669,6 +2673,9 @@ def sim_files_dd(ctx: BuildContext, lambdas: Sequence[float]) -> None:
         chunk_steps: int,
         seed: bool,
     ) -> None:
+        restrain_solvent = not bound_leg and (
+            seed or getattr(sim, "dd_solvent_restraint", "none") == "legacy_all_atoms"
+        )
         with template.open("rt") as fin, destination.open("wt") as fout:
             if not seed:
                 fout.write(f"! total_steps={steps}\n")
@@ -2688,8 +2695,10 @@ def sim_files_dd(ctx: BuildContext, lambdas: Sequence[float]) -> None:
                     line = "\n"
                 elif not bound_leg and "nmropt = " in line:
                     line = "  nmropt = 0,\n"
-                elif not bound_leg and "ntr = " in line:
-                    line = "  ntr = 1,\n"
+                elif (seed or not bound_leg) and "ntr = " in line:
+                    line = f"  ntr = {int(seed or restrain_solvent)},\n"
+                elif not bound_leg and not restrain_solvent and "restraint_wt = " in line:
+                    line = "  restraint_wt = 0.0,\n"
                 elif "restraintmask" in line:
                     if bound_leg and seed:
                         line = (
@@ -2697,7 +2706,8 @@ def sim_files_dd(ctx: BuildContext, lambdas: Sequence[float]) -> None:
                             f"'((@CA & {non_loop_mask}) | :{mol}) & !@H=',\n"
                         )
                     elif not bound_leg:
-                        line = f"  restraintmask = ':{mol}',\n"
+                        mask = f":{mol}" if restrain_solvent else ""
+                        line = f"  restraintmask = '{mask}',\n"
 
                 line = (
                     line.replace("_temperature_", str(temperature))
@@ -2742,6 +2752,7 @@ def sim_files_dd(ctx: BuildContext, lambdas: Sequence[float]) -> None:
         _apply_restraintmask_length_limit(
             destination,
             prmtop_for_masks,
+            extra_restraint=(extra_mask, extra_fc) if extra_mask and not seed else None,
             cache_dir=cache_dir,
             cache_tag=(
                 _fe_eq_cache_tag(comp, win)
@@ -3056,20 +3067,12 @@ def sim_files_z(ctx: BuildContext, lambdas: Sequence[float]) -> None:
             _write_cmass_dump_block(mdin, istep1=int(ntwx))
 
         # Patch mdin with extra restraints (only mdin-XX)
-        if extra_mask:
-            try:
-                content = out_path.read_text()
-                content = _patch_restraint_block(content, extra_mask, extra_fc)
-                out_path.write_text(content)
-            except Exception as e:
-                logger.warning(
-                    f"[extra_restraints] Could not patch {out_path.name}: {e}"
-                )
         _apply_restraintmask_length_limit(
             out_path,
             prmtop_for_masks,
             cache_dir=cache_dir,
             cache_tag=f"{comp}-mdin-template",
+            extra_restraint=(extra_mask, extra_fc) if extra_mask else None,
             cache_master=cache_master,
         )
 
@@ -3222,20 +3225,12 @@ def sim_files_z(ctx: BuildContext, lambdas: Sequence[float]) -> None:
         if coion_selection is not None:
             _ensure_ntr_enabled(out_path)
         # Patch mdin with extra restraints (only mdin-template)
-        if extra_mask:
-            try:
-                content = out_path.read_text()
-                content = _patch_restraint_block(content, extra_mask, extra_fc)
-                out_path.write_text(content)
-            except Exception as e:
-                logger.warning(
-                    f"[extra_restraints] Could not patch {out_path.name}: {e}"
-                )
         _apply_restraintmask_length_limit(
             out_path,
             prmtop_for_masks,
             cache_dir=cache_dir,
             cache_tag=f"{comp}-mdin-template",
+            extra_restraint=(extra_mask, extra_fc) if extra_mask else None,
             cache_master=cache_master,
             additional_groups=coion_groups,
         )
@@ -3843,20 +3838,12 @@ def sim_files_x(ctx: BuildContext, lambdas: Sequence[float]) -> None:
         mdin.write(" /\n")
         _write_cmass_dump_block(mdin, istep1=int(ntwx))
     # Patch mdin with extra restraints (only mdin-template)
-    if extra_mask:
-        try:
-            content = out_path.read_text()
-            content = _patch_restraint_block(content, extra_mask, extra_fc)
-            out_path.write_text(content)
-        except Exception as e:
-            logger.warning(
-                f"[extra_restraints] Could not patch {out_path.name}: {e}"
-            )
     _apply_restraintmask_length_limit(
         out_path,
         prmtop_for_masks,
         cache_dir=cache_dir,
         cache_tag="x-mdin-template",
+        extra_restraint=(extra_mask, extra_fc) if extra_mask else None,
         cache_master=cache_master,
     )
 

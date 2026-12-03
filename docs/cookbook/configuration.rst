@@ -69,7 +69,9 @@ SEPTOP RBFE require ``x``, and ASFE requires ``y``/``m``. Set the corresponding
 Lambda schedules can be customized per component using ``fe_sim.component_lambdas``
 (or ``<comp>_lambdas`` keys). When a component is missing from that map, it
 inherits the top-level ``fe_sim.lambdas`` list. Values can be written as YAML lists
-or comma/space separated strings; validation ensures ascending order.
+or comma/space separated strings. Each coupling parameter (耦合参数) must be
+finite and lie in [0, 1]. Adjacent windows must remain strictly increasing
+when Amber writes their four-decimal energy labels.
 
 FE-window equilibration and output cadence
 -------------------------------------------
@@ -217,7 +219,11 @@ feed into the low-level ops documented in :doc:`../developer_guide/internal_buil
      - Toggles between neutralisation-only or salt+neutralisation workflows.
    * - ``extra_restraints``
      - Restraint ops
-     - Adds positional restraints for ABFE builders.
+     - Selects atoms for extra positional restraints (位置约束) in binding
+       production. The selection is evaluated on each window’s ``full.pdb``.
+       ``extra_restraint_fc`` sets the weight on the selected atoms in
+       kcal/mol/Å². The template weight still applies to other restrained
+       atoms, including dummy atoms (虚拟原子). An empty selection raises an error.
    * - ``extra_conformation_restraints``
      - Restraint ops
      - JSON specification for conformational restraints.
@@ -274,6 +280,22 @@ resolved :class:`~batter.config.simulation.SimulationConfig`:
   default to ``"yes"``, omitting either field enables MC-water moves for its
   corresponding stage. MC-water REMD requires the patched AMBER26 MPI build
   described in :doc:`amber_compilation`.
+
+Traditional DD solvent legs
+---------------------------
+
+New traditional double-decoupling (DD，双重去耦) runs sample the free
+ligand in the solvent charge and Lennard-Jones legs (``f`` and ``w``).
+The default ``fe_sim.dd_solvent_restraint: none`` removes ligand positional
+restraints (配体位置约束) during production. Preparation retains its restraints.
+The charge leg keeps both overlapping ligand copies and Amber's linear
+thermodynamic integration (TI，热力学积分) atom pairing.
+
+For historical reproduction, set ``fe_sim.dd_solvent_restraint: legacy_all_atoms``.
+This applies 50 kcal/mol/Å² to every solvent ligand atom during production,
+including both charge copies. It restricts the ligand’s internal
+conformational ensemble (构象系综). The historical analysis includes no
+free-energy term for releasing these atom-wise restraints in solvent.
 
 ABFE bulk-ligand restraint
 --------------------------

@@ -15,7 +15,7 @@ import os
 from loguru import logger
 from batter.utils import COMPONENTS_LAMBDA_DICT
 from batter.config.defaults import DEFAULT_N_BOOTSTRAPS, DEFAULT_NTPR
-from batter.config.utils import coerce_yes_no
+from batter.config.utils import coerce_yes_no, validate_lambda_schedule
 from batter.config.remd import RemdArgs
 
 if TYPE_CHECKING:
@@ -137,7 +137,7 @@ class SimulationConfig(BaseModel):
                 out[comp_key] = int(value)
             return out
 
-        def _coerce_lambda_list(name: str, seq: Any) -> List[float]:
+        def _coerce_lambda_list(seq: Any) -> List[float]:
             if seq is None:
                 return []
             if isinstance(seq, str):
@@ -147,8 +147,6 @@ class SimulationConfig(BaseModel):
                 out = [float(x) for x in seq]
             else:
                 out = [float(seq)]
-            if out and any(left > right for left, right in zip(out, out[1:])):
-                raise ValueError(f"{name} values must be in ascending order.")
             return out
 
         n_steps = _coerce_step_dict(
@@ -158,7 +156,7 @@ class SimulationConfig(BaseModel):
         if proto_key in {"rbfe", "rbfe_septop"} and "x" not in n_steps:
             n_steps["x"] = 300_000
 
-        base_lambdas = _coerce_lambda_list("lambdas", _fe_attr("lambdas", list) or [])
+        base_lambdas = _coerce_lambda_list(_fe_attr("lambdas", list) or [])
         component_lambda_map: dict[str, List[float]] = {}
         raw_component_lambdas = dict(_fe_attr("component_lambdas", dict) or {})
         for comp, seq in raw_component_lambdas.items():
@@ -167,9 +165,7 @@ class SimulationConfig(BaseModel):
                 raise ValueError(
                     f"Unknown component '{comp_key}' in component_lambdas; valid components: {', '.join(sorted(FEP_COMPONENTS))}."
                 )
-            component_lambda_map[comp_key] = _coerce_lambda_list(
-                f"component_lambdas['{comp_key}']", seq
-            )
+            component_lambda_map[comp_key] = _coerce_lambda_list(seq)
 
         required_components = {
             "abfe": ["z"],
@@ -286,6 +282,7 @@ class SimulationConfig(BaseModel):
             "dec_int": _fe_attr("dec_int", lambda: "mbar"),
             "remd": remd_flag,
             "remd_nstlim": remd_nstlim,
+            "dd_solvent_restraint": _fe_attr("dd_solvent_restraint", lambda: "none"),
             "rocklin_correction": coerce_yes_no(
                 _fe_attr("rocklin_correction", lambda: "no")
             ),
@@ -428,6 +425,10 @@ class SimulationConfig(BaseModel):
         15.0, description="Initial solvent shell radius (Å)"
     )
 
+    dd_solvent_restraint: Literal["none", "legacy_all_atoms"] = Field(
+        "none",
+        description="Solvent ligand positional restraint during traditional DD f/w production.",
+    )
     rocklin_correction: Literal["yes", "no"] = Field(
         "no", description="Rocklin correction"
     )
@@ -923,7 +924,7 @@ class SimulationConfig(BaseModel):
                 logger.debug(
                     f"No per-component lambdas for '{comp}'; using default lambdas."
                 )
-            self.component_lambdas[comp] = lambdas
+            self.component_lambdas[comp] = validate_lambda_schedule(lambdas)
 
         # membrane simulation if lipids defined
         self.membrane_simulation = len(self.lipid_mol) > 0

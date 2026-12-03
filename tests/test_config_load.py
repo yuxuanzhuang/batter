@@ -408,6 +408,13 @@ def test_fesim_args_unsorted_lambdas():
         FESimArgs(lambdas=[0.5, 0.1])
 
 
+@pytest.mark.parametrize("field", ["lambdas", "z_lambdas"])
+@pytest.mark.parametrize("schedule", [[-0.01], [1.001], [float("nan")], [float("inf")], [0, 0], [0, 0.000001], [0.10001, 0.10002]])
+def test_fesim_args_rejects_invalid_lambda_states(field, schedule):
+    with pytest.raises(ValidationError, match="Lambda values"):
+        FESimArgs.model_validate({field: schedule})
+
+
 def test_fesim_args_rejects_stage1_steps():
     with pytest.raises(ValidationError):
         FESimArgs.model_validate(
@@ -418,6 +425,15 @@ def test_fesim_args_rejects_stage1_steps():
 def test_fesim_args_ingests_legacy_component_lambdas():
     args = FESimArgs.model_validate({"lambdas": [0, 1], "z_lambdas": "0 0.5 1.0"})
     assert args.component_lambdas["z"] == [0.0, 0.5, 1.0]
+
+
+def test_fesim_args_accepts_delimited_lambda_schedules():
+    sim = FESimArgs.model_validate({
+        "lambdas": "0, 0.2 1",
+        "component_lambdas": {"z": "0 0.3,1"},
+    })
+    assert sim.lambdas == [0, 0.2, 1]
+    assert sim.component_lambdas["z"] == [0, 0.3, 1]
 
 
 def test_fesim_args_rejects_num_fe_extends() -> None:
@@ -691,6 +707,18 @@ def test_sim_config_asfe_requires_y_steps(tmp_path: Path) -> None:
     )
     with pytest.raises(ValueError, match="requires positive steps for component 'y'"):
         SimulationConfig.from_sections(create, fe_args, protocol="asfe")
+
+
+@pytest.mark.parametrize("options, expected", [
+    ({}, "none"),
+    ({"dd_solvent_restraint": "legacy_all_atoms"}, "legacy_all_atoms"),
+])
+def test_dd_solvent_restraint_configuration(tmp_path, options, expected):
+    args = FESimArgs(lambdas=[0., 1.], n_steps=dict.fromkeys("efvw", 100), **options)
+    cfg = SimulationConfig.from_sections(_minimal_create(tmp_path), args, protocol="dd")
+    assert cfg.dd_solvent_restraint == expected
+    with pytest.raises(ValidationError, match="dd_solvent_restraint"):
+        FESimArgs(dd_solvent_restraint="unrecognized")
 
 
 def test_component_lambdas_override_from_sections(tmp_path: Path) -> None:

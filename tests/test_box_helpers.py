@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import json
+import shutil
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -49,6 +50,35 @@ def _format_prmtop_names(values: list[str], per_line: int = 20) -> str:
         "".join(f"{value:<4}" for value in values[i : i + per_line])
         for i in range(0, len(values), per_line)
     )
+
+
+def test_vacuum_launcher_topology_follows_hmr_setting(tmp_path, monkeypatch):
+    fixture = Path(__file__).parent / "data" / "ligand_params" / "b74b7e78c757"
+    work = tmp_path / "fe" / "m"
+    params = tmp_path / "params"
+    shutil.copytree(fixture, params)
+    amber_dir = Path(box.__file__).parents[1] / "templates" / "amber_files_orig"
+    window = work / "m-1"
+    ctx = SimpleNamespace(
+        working_dir=work, window_dir=window, build_dir=work / "build", amber_dir=amber_dir,
+        sim=SimpleNamespace(hmr="yes"), comp="m", residue_name="lig",
+    )
+
+    def stage_tleap_coordinates(command, working_dir):
+        for ext in ("pdb", "inpcrd"):
+            shutil.copy2(params / f"lig.{ext}", working_dir / f"vac.{ext}")
+
+    monkeypatch.setattr(box, "run_with_log", stage_tleap_coordinates)
+    box.create_box_m(ctx)
+    hmr = pmd.load_file(str(window / "full_merged.prmtop"))
+    assert all(atom.mass == pytest.approx(3.024) for atom in hmr.atoms if atom.atomic_number == 1)
+    # Rebuild with the requested physical masses while the HMR topology is still present.
+    ctx.sim.hmr = "no"
+    box.create_box_m(ctx)
+    assert (window / "full.hmr.prmtop").is_file()
+    assert (window / "full_merged.prmtop").read_bytes() == (fixture / "lig.prmtop").read_bytes()
+    physical = pmd.load_file(str(window / "full_merged.prmtop"))
+    assert all(atom.mass < 1.1 for atom in physical.atoms if atom.atomic_number == 1)
 
 
 def test_first_atom_position_uses_first_atom_not_center_of_mass(tmp_path: Path) -> None:

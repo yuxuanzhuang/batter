@@ -301,16 +301,15 @@ def rewrite_prmtop_reference(text: str, *, hmr: bool) -> str:
     )
 
 
-def run_parmed_hmr_if_enabled(sim_hmr: str | bool, amber_dir: Path, window_dir: Path) -> None:
-    """Run parmed HMR conversion if enabled by the simulation config."""
+def run_parmed_hmr_if_enabled(sim_hmr: str | bool, amber_dir: Path, window_dir: Path) -> Path:
+    """Return the topology with the requested masses, running ParmEd for HMR."""
     hmr = str(sim_hmr).lower() == "yes" if not isinstance(sim_hmr, bool) else sim_hmr
     if not hmr:
         logger.debug("[box] HMR disabled; skipping parmed-hmr.")
-        return
+        return window_dir / "full.prmtop"
     parmed_hmr = amber_dir / "parmed-hmr.in"
     if not parmed_hmr.exists():
-        logger.warning("[box] parmed-hmr.in not found in amber_dir; skipping HMR.")
-        return
+        raise FileNotFoundError(f"HMR was requested but the ParmEd input is missing: {parmed_hmr}")
     shutil.copy2(parmed_hmr, window_dir / "parmed-hmr.in")
     parmed_exe = shutil.which("parmed")
     env = None
@@ -334,11 +333,17 @@ def run_parmed_hmr_if_enabled(sim_hmr: str | bool, amber_dir: Path, window_dir: 
             f"{shlex.quote('from parmed.scripts import clapp; clapp()')} "
             "-O -n -i parmed-hmr.in > parmed-hmr.log"
         )
+    output = window_dir / "full.hmr.prmtop"
+    before = output.stat() if output.exists() else None
     run_with_log(
         command,
         working_dir=window_dir,
         env=env,
     )
+    after = output.stat()
+    if not after.st_size or (before and before.st_ctime_ns == after.st_ctime_ns and before.st_ino == after.st_ino):
+        raise RuntimeError(f"ParmEd did not produce a fresh HMR topology: {output}")
+    return output
 
 
 def format_ranges(numbers: Iterable[int]) -> str:

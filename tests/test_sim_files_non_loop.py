@@ -661,6 +661,55 @@ def test_co_alchemical_manifest_validation_rejects_changed_topology(
         )
 
 
+@pytest.mark.parametrize("historical", [True, False])
+def test_co_alchemical_reuse_rechecks_ion_identity_and_allows_translation(tmp_path: Path, historical):
+    sim = SimpleNamespace(fe_type="uno_dd", dec_method="dd", rocklin_correction="no",
+                          cation="Na+", anion="Cl-")
+    ctx = SimpleNamespace(window_dir=tmp_path, comp="y", residue_name="LIG", win=-1, sim=sim)
+    residues = [("LIG", 6, 1., 0.), ("Cl-", 17, -1., 30.),
+                ("Na+", 11, 1., 40.), ("Cl-", 17, -1., 20.)]
+
+    def write_system(order, shift=0.):
+        parm = sim_files.pmd.Structure()
+        positions = []
+        for index in order:
+            name, element, charge, x = residues[index]
+            atom = sim_files.pmd.Atom(name=name, type=name, atomic_number=element,
+                                      charge=charge, mass=12.)
+            atom_type = sim_files.pmd.AtomType(name, index + 1, 12., element)
+            atom_type.set_lj_params(0.1, 2.)
+            atom.atom_type = atom_type
+            parm.add_atom(atom, name, len(positions) + 1)
+            positions.append((x + shift, 0., 0.))
+        parm.coordinates = np.asarray(positions)
+        parm.save(str(tmp_path / "full.prmtop"), overwrite=True)
+        parm.save(str(tmp_path / "full.pdb"), overwrite=True)
+
+    write_system((0, 1, 2, 3))
+    original = sim_files._co_alchemical_ion_selection(ctx)
+    assert original["selected_atom_indices"] == [2]
+    manifest = tmp_path / sim_files.CO_ALCHEMICAL_ION_MANIFEST
+    if historical:
+        original.pop("pdb_sha256")
+        original.pop("topology_sha256")
+        original.pop("ion_settings")
+        manifest.write_text(json.dumps(original))
+
+    ctx.win = 0
+    write_system((0, 1, 2, 3), shift=5.)
+    translated = sim_files._co_alchemical_ion_selection(ctx)
+    assert translated["selected_atom_indices"] == [2]
+    assert translated["selection_reference_position"] == [5., 0., 0.]
+    assert json.loads(manifest.read_text()) == translated
+
+    write_system((0, 2, 1, 3), shift=5.)
+    assert (tmp_path / "full.prmtop").stat().st_size == translated["topology_size_bytes"]
+    assert (tmp_path / "full.pdb").stat().st_size == translated["pdb_size_bytes"]
+    with pytest.raises(ValueError, match="selection differs from the scaffold"):
+        sim_files._co_alchemical_ion_selection(ctx)
+    assert json.loads(manifest.read_text()) == translated
+
+
 def test_co_alchemical_restraint_cache_mismatch_rebuilds_local_group(
     tmp_path: Path,
 ) -> None:
@@ -781,6 +830,93 @@ def test_nonmaster_restraint_conversion_populates_and_reuses_cache(
     assert "Converted from restraintmask\n25\n" in changed_weight.read_text()
 
 
+def test_restraint_cache_follows_atom_order(tmp_path: Path) -> None:
+    topology = tmp_path / "vac.pdb"
+    mdin = tmp_path / "mdin-template"
+    for names, expected in ((("C1", "C2"), 1), (("C2", "C1"), 2)):
+        topology.write_text("".join(
+            f"HETATM{i:5} {name:4} LIG A   1       0.000   0.000   0.000  1.00  0.00           C\n"
+            for i, name in enumerate(names, 1)
+        ) + "END\n")
+        mdin.write_text("&cntrl\n ntr=1,\n restraint_wt=5,\n restraintmask='@C1',\n/\n")
+        sim_files._apply_restraintmask_length_limit(
+            mdin, topology, cache_dir=tmp_path / "cache", cache_tag="z-mdin-template"
+        )
+        assert f"ATOM {expected} {expected}\n" in mdin.read_text()
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_dd_bound_seed_and_production_restraints(tmp_path: Path, monkeypatch, explicit):
+    window = tmp_path / "v-1"
+    window.mkdir()
+    pdb = (
+        "HETATM    1  Pb  DUM A   1       0.000   0.000   0.000  1.00  0.00          PB\n"
+        "ATOM      2  CA  ALA A   2       1.000   0.000   0.000  1.00  0.00           C\n"
+        "HETATM    3  C1  LIG A   3       2.000   0.000   0.000  1.00  0.00           C\nEND\n"
+    )
+    (window / "full.pdb").write_text(pdb)
+    (window / "vac.pdb").write_text(pdb)
+    amber_dir = Path(sim_files.__file__).parents[1] / "templates" / "amber_files_orig"
+    ctx = SimpleNamespace(
+        comp="v", win=-1, residue_name="LIG", window_dir=window, amber_dir=amber_dir,
+        sim=SimpleNamespace(dec_method="dd", temperature=298.15, ntwx=500, dic_n_steps={"v": 100}, all_atoms="yes"),
+        extra={"extra_restraints": "name CA", "extra_restraint_fc": 3.0} if explicit else {},
+    )
+    monkeypatch.setattr(sim_files, "_find_prmtop_for_masks", lambda _: window / "full.pdb")
+    monkeypatch.setattr(sim_files, "_resolve_non_loop_mask", lambda *a, **kw: ":2")
+    sim_files.sim_files_dd(ctx, [0., 1.])
+    preparation = (window / "eq.in").read_text()
+    assert "ntr = 1," in preparation
+    assert "50\nATOM 2 3\n" in preparation
+    production = (window / "mdin-template").read_text()
+    if explicit:
+        assert "ntr = 1," in production
+        assert "Extra positional restraint\n3\nATOM 2 2\n" in production
+    else:
+        assert "ntr = 0," in production
+        assert "ATOM " not in production
+
+
+@pytest.mark.parametrize("component", ["f", "w"])
+@pytest.mark.parametrize("mode", ["none", "legacy_all_atoms"])
+def test_dd_solvent_production_restraints(tmp_path, monkeypatch, component, mode):
+    window = tmp_path / f"{component}00"
+    window.mkdir()
+    pdb = (
+        "HETATM    1  Pb  DUM A   1       0.000   0.000   0.000  1.00  0.00          PB\n"
+        "HETATM    2  C1  LIG A   2       1.000   0.000   0.000  1.00  0.00           C\n"
+    )
+    if component == "f":
+        pdb += "HETATM    3  C1  LIG A   3       1.000   0.000   0.000  1.00  0.00           C\n"
+    (window / "full.pdb").write_text(pdb + "END\n")
+    (window / "vac.pdb").write_text(pdb + "END\n")
+    amber_dir = Path(sim_files.__file__).parents[1] / "templates" / "amber_files_orig"
+    ctx = SimpleNamespace(
+        comp=component, win=0, residue_name="LIG", window_dir=window, amber_dir=amber_dir,
+        sim=SimpleNamespace(
+            dec_method="dd", temperature=298.15, ntwx=500, dic_n_steps={component: 100},
+            all_atoms="yes", dd_solvent_restraint=mode,
+        ),
+    )
+    monkeypatch.setattr(sim_files, "_find_prmtop_for_masks", lambda _: window / "full.pdb")
+    sim_files.sim_files_dd(ctx, [0., 1.])
+    preparation = (window / "eq.in").read_text()
+    production = (window / "mdin-template").read_text()
+    ligand_atoms = "ATOM 2 3" if component == "f" else "ATOM 2 2"
+    assert "ntr = 1," in preparation and "50\n" + ligand_atoms in preparation
+    if mode == "legacy_all_atoms":
+        assert "ntr = 1," in production and "50\n" + ligand_atoms in production
+    else:
+        assert "ntr = 0," in production and "restraint_wt = 0.0," in production
+        assert "restraintmask = ''," in production and "ATOM " not in production
+    assert "timask1 = ':2'," in production
+    if component == "f":
+        assert "ifsc = 0," in production
+        assert "timask2 = ':3'," in production and "crgmask = ':3'," in production
+    else:
+        assert "ifsc = 1," in production and "scmask1 = ':2'," in production
+
+
 def test_legacy_restraint_conversion_appends_separate_counterion_group(
     tmp_path: Path,
 ) -> None:
@@ -843,15 +979,14 @@ def test_extra_restraints_are_included_in_legacy_group_conversion(tmp_path: Path
         "  restraintmask = '@1',\n"
         "/\n"
     )
-    mdin.write_text(sim_files._patch_restraint_block(text, "@2", 50.0))
+    mdin.write_text(text)
 
-    sim_files._apply_restraintmask_length_limit(mdin, prmtop)
+    sim_files._apply_restraintmask_length_limit(mdin, prmtop, extra_restraint=("@2", 50.0))
 
     converted = mdin.read_text()
     assert "restraintmask =" not in converted
-    assert "Converted from restraintmask" in converted
-    assert "50" in converted
-    assert "ATOM 1 2" in converted
+    assert "Converted from restraintmask\n5\nATOM 1 1\n" in converted
+    assert "Extra positional restraint\n50\nATOM 2 2\n" in converted
 
 
 def test_restraintmask_without_prmtop_is_left_as_mask(tmp_path: Path) -> None:
@@ -1299,7 +1434,7 @@ def test_maybe_extra_mask_uses_absolute_indices_for_all_selected_atoms(
     assert saved["selection"] == "name CB or resname LIG"
 
 
-def test_maybe_extra_mask_reuses_equil_json_for_non_minus_one_windows(tmp_path: Path) -> None:
+def test_maybe_extra_mask_resolves_current_window_atoms_and_weight(tmp_path: Path) -> None:
     equil_dir = tmp_path / "equil"
     equil_dir.mkdir(parents=True, exist_ok=True)
     (equil_dir / "extra_restraints.json").write_text(
@@ -1312,11 +1447,14 @@ def test_maybe_extra_mask_reuses_equil_json_for_non_minus_one_windows(tmp_path: 
         equil_dir=equil_dir,
         build_dir=tmp_path / "build",
     )
-    mask, force_const = sim_files._maybe_extra_mask(
-        ctx, tmp_path / "unused", resid_shift=2
+    window = tmp_path / "z00"
+    window.mkdir()
+    (window / "full.pdb").write_text(
+        "ATOM      1  CA  ALA A  10       0.000   0.000   0.000  1.00  0.00           C\nEND\n"
     )
-    assert mask == "@9"
-    assert force_const == pytest.approx(9.0)
+    mask, force_const = sim_files._maybe_extra_mask(ctx, window)
+    assert mask == "@1"
+    assert force_const == pytest.approx(10.0)
 
 
 def test_sim_files_y_uses_only_first_dum_atom_position_restraint(tmp_path: Path) -> None:
