@@ -41,6 +41,6 @@ git -C "$repo" submodule status > "$prefix/share/batter-release/submodules.txt"
 echo "$revision" > "$prefix/share/batter-release/revision"
 conda-pack -p "$prefix" --dest-prefix /opt/batter --format tar.gz --compress-level 1 --n-threads 4 -o runtime.tar.gz
 image="batter-${revision:0:12}-linux-amd64.sif"
-apptainer build --build-arg "revision=$revision" "$image" "$repo/packaging/apptainer/batter.def"
+apptainer build --mksquashfs-args "-Xcompression-level 3" --build-arg "revision=$revision" "$image" "$repo/packaging/apptainer/batter.def"
 apptainer test --cleanenv "$image"
 sha256sum "$image" > "$image.sha256"
