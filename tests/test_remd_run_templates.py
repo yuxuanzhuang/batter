@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -71,6 +73,54 @@ def _prepare_component(
     )
     (win0 / "eq.rst7").write_text("rst\n")
     return comp_dir, win0, tmpl
+
+
+@pytest.mark.parametrize("component,charged", [("z", True), ("y", True), ("y", False)])
+def test_batch_reference_across_two_windows_and_100ps_fresh_run(tmp_path, component, charged):
+    script = "run-local-batch.bash"
+    directory, win0, template = _prepare_component(
+        tmp_path, script_name=script, template_name="mdin-batch-template",
+        total_steps=50_000, nstlim=5000,
+    )
+    template.write_text(template.read_text().replace("&cntrl", "&cntrl\n ntr=1,") +
+                        ("Co-alchemical ion positional restraint\n10.0\nATOM 43 43\nEND\nEND\n" if charged else ""))
+    new0 = directory / f"{component}00"
+    if new0 != win0:
+        win0.rename(new0)
+    shutil.copytree(new0, directory / f"{component}01")
+    runner = directory / script
+    runner.write_text(runner.read_text().replace("N_WINDOWS=1", "N_WINDOWS=2"))
+    stub = tmp_path / "pmemd.sh"
+    _write_success_pmemd_stub(stub)
+    env = dict(os.environ, PMEMD_MPI_EXEC=str(stub), MPI_EXEC="/bin/bash", MPI_FLAGS=" ", COMP=component)
+    result = subprocess.run(["bash", script], cwd=directory, env=env, text=True, capture_output=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    group = [shlex.split(line) for line in (directory / "mdin.in.groupfile").read_text().splitlines()]
+    references = [line[line.index("-ref") + 1] for line in group]
+    expected = [f"{component}00/eq.rst7", f"{component}{0 if charged else 1:02d}/eq.rst7"]
+    assert references == expected
+    assert (directory / f"{component}01/md-01.rst7").exists()
+
+
+@pytest.mark.parametrize("script,template", [
+    ("run-local-batch.bash", "mdin-batch-template"),
+    ("run-local-remd.bash", "mdin-remd-template"),
+])
+def test_resume_requires_reference_even_with_valid_numbered_restart(tmp_path, script, template):
+    directory, win, mdin = _prepare_component(
+        tmp_path, script_name=script, template_name=template, total_steps=50_000,
+    )
+    mdin.write_text(mdin.read_text().replace("&cntrl", "&cntrl\n ntr=1,"))
+    (win / "eq.rst7").unlink()
+    (win / "production-start.ps").write_text("1.0\n")
+    (win / "md-01.rst7").write_text(_restart_text(1.02))
+    stub = tmp_path / "pmemd.sh"
+    _write_success_pmemd_stub(stub)
+    env = dict(os.environ, PMEMD_MPI_EXEC=str(stub), MPI_EXEC="/bin/bash", MPI_FLAGS=" ")
+    result = subprocess.run(["bash", script], cwd=directory, env=env, capture_output=True, text=True)
+    assert result.returncode != 0
+    assert "Missing positional restraint reference" in result.stderr + result.stdout
+    assert not (win / "md-02.rst7").exists()
 
 
 def _extract_dt(template_path: Path) -> float:
@@ -639,3 +689,30 @@ def test_remd_reduces_all_windows_but_logs_only_window_zero(tmp_path):
     for line in result.stdout.splitlines():
         if "Reduced dt in" in line or "Applied retry dt in" in line:
             assert "./z00/" in line
+
+
+def test_coion_batch_resume_rejects_proven_distinct_historical_center(tmp_path):
+    script = "run-local-batch.bash"
+    root, w0, mdin = _prepare_component(tmp_path, script_name=script, template_name="mdin-batch-template",
+                                         total_steps=100_000)
+    group = "Co-alchemical ion positional restraint\n10\nATOM 1 1\nEND\nEND\n"
+    mdin.write_text(mdin.read_text().replace("&cntrl", "&cntrl\n ntr=1,") + group)
+    (root / script).write_text((root / script).read_text().replace("N_WINDOWS=1", "N_WINDOWS=2"))
+    shutil.copy(_repo_root() / "batter/utils/amber_controls.py", root)
+    w1 = root / "z01"
+    shutil.copytree(w0, w1)
+    for i, window in enumerate((w0, w1)):
+        (window / "eq.rst7").write_text("reference\n1 0.0\n" + "".join(f"{x:12.7f}" for x in [10.+i, 2., 3.]) + "\n")
+        (window / "md-01.rst7").write_text(_restart_text(0.1))
+        (window / "md-01.out").write_text(f"| REFC: {window.name}/eq.rst7\n &cntrl\n ntr=1,\n /\n" + group)
+    stub = tmp_path / "pmemd.sh"
+    _write_success_pmemd_stub(stub)
+    env = dict(os.environ, PMEMD_MPI_EXEC=str(stub), MPI_EXEC="/bin/bash", MPI_FLAGS=" ")
+    result = subprocess.run(["bash", script], cwd=root, env=env, capture_output=True, text=True)
+    assert result.returncode != 0
+    assert "Incompatible co-ion positional restraint centers" in result.stderr
+    assert not (w0 / "md-02.rst7").exists()
+    shutil.copyfile(w0 / "eq.rst7", w1 / "eq.rst7")
+    result = subprocess.run(["bash", script], cwd=root, env=env, capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (w1 / "md-02.rst7").is_file()

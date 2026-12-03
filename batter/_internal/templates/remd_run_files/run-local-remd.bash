@@ -202,8 +202,10 @@ mark_remd_finished() {
     echo "[INFO] ${PFOLDER_ABS}: REMD complete (window zero, 100 ps tolerance)."
 }
 window0_is_complete() {
+    local remaining_ps
+    remaining_ps=$(awk -v cur="$current_ps" -v total="$total_ps" 'BEGIN {print total-cur}')
     production_is_complete "$current_ps" "$total_ps" "$dt_ps" ||
-        awk -v cur="$current_ps" -v total="$total_ps" 'BEGIN {exit !(total>=100 && total-cur<=100+1e-6)}'
+        can_skip_short_final_tail "$total_ps" "$current_ps" "$remaining_ps"
 }
 start_ps=$(production_start_ps "${PFOLDER}/${WIN0}/production-start.ps" "${PFOLDER}/${WIN0}/eq.rst7")
 restart_name=$(select_window_restart_name "${PFOLDER}/${WIN0}" "$start_ps" "$retry") || exit 1
@@ -310,6 +312,7 @@ if (( remaining_steps > 0 )); then
         write_mdin_remd_current "$tmpl" "$chunk_steps" "$run_exchg" "$first_run" "$dumpave_file" > "$current_mdin"
 
         rst_in=${restart_names[i]}
+        check_production_restraint_reference "$current_mdin" "${PFOLDER}/${win_00}/eq.rst7" "${PFOLDER}/${win}" || exit 1
 
         echo "-O -i ${win}/mdin-remd-current -p ${win_00}/${PRMTOP} -c ${win}/${rst_in} -o ${win}/${out_tag}.out -r ${win}/${rst_out} -x ${win}/${out_tag}.nc -ref ${win_00}/eq.rst7 -inf ${win}/mdinfo -l ${win}/${out_tag}.log -e ${win}/${out_tag}.mden" >> "$groupfile"
     done

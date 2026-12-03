@@ -174,7 +174,7 @@ echo "${PFOLDER_ABS}: Current completed production time: ${current_ps} ps / ${to
 
 remaining_ps=$(awk -v tot="$total_ps" -v cur="$current_ps" 'BEGIN{printf "%.6f\n", tot-cur}')
 remaining_steps=$(remaining_steps_from_time "$total_ps" "$current_ps" "$dt_ps")
-if awk -v tot="$total_ps" -v rem="$remaining_ps" 'BEGIN{exit !(tot>=100 && rem<=100)}'; then
+if can_skip_short_final_tail "$total_ps" "$current_ps" "$remaining_ps"; then
     remaining_steps=0
     current_ps="$total_ps"
 fi
@@ -223,7 +223,12 @@ if (( remaining_steps > 0 )); then
             exit 1
         fi
 
-        echo "-O -i ${win}/mdin-current -p ${win}/${PRMTOP} -c ${win}/${rst_in} -o ${win}/${out_tag}.out -r ${win}/${rst_out} -x ${win}/${out_tag}.nc -ref ${win}/eq.rst7 -inf ${win}/mdinfo -l ${win}/${out_tag}.log -e ${win}/${out_tag}.mden" >> "$groupfile"
+        reference="${WIN0}/eq.rst7"
+        if [[ "$COMP" == "y" ]] && ! grep -Fxq 'Co-alchemical ion positional restraint' "$tmpl"; then
+            reference="${win}/eq.rst7"
+        fi
+        check_production_restraint_reference "$current_mdin" "${PFOLDER}/$reference" "${PFOLDER}/${win}" || exit 1
+        echo "-O -i ${win}/mdin-current -p ${win}/${PRMTOP} -c ${win}/${rst_in} -o ${win}/${out_tag}.out -r ${win}/${rst_out} -x ${win}/${out_tag}.nc -ref ${reference} -inf ${win}/mdinfo -l ${win}/${out_tag}.log -e ${win}/${out_tag}.mden" >> "$groupfile"
     done
 
     # Build an MPI launch prefix that works for mpirun or srun.

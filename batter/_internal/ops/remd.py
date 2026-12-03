@@ -417,6 +417,10 @@ def write_remd_run_scripts(
     if check_src.exists():
         check_dst.write_text(check_src.read_text())
         out.append(check_dst)
+        if comp in {"z", "y"}:
+            guard = comp_dir / "amber_controls.py"
+            guard.write_bytes((Path(__file__).resolve().parents[2] / "utils/amber_controls.py").read_bytes())
+            out.append(guard)
 
     return out
 

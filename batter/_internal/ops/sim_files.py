@@ -11,6 +11,7 @@ import numpy as np
 import pandas as pd
 import MDAnalysis as mda
 from MDAnalysis.lib.distances import distance_array, minimize_vectors
+from MDAnalysis.lib.mdamath import triclinic_vectors
 from loguru import logger
 import os
 import json
@@ -46,7 +47,8 @@ CO_ALCHEMICAL_ION_PREFERRED_DISTANCE = 15.0
 CO_ALCHEMICAL_ION_PAIR_DISTANCE_WARNING = 10.0
 CO_ALCHEMICAL_ION_RESTRAINT_FORCE = 10.0
 CO_ALCHEMICAL_ION_RESTRAINT_TITLE = "Co-alchemical ion positional restraint"
-CO_ALCHEMICAL_ION_SELECTION_METHOD = "balanced-pbc-v1"
+CO_ALCHEMICAL_ION_SELECTION_METHOD = "balanced-pbc-v2"
+CO_ALCHEMICAL_CHARGE_TOLERANCE = 5.0e-3
 CO_ALCHEMICAL_ION_SELECTION_SEEDS = 16
 CO_ALCHEMICAL_WATER_RESNAMES = {
     "WAT",
@@ -74,7 +76,7 @@ def _normalized_ion_token(value: object) -> str:
     return re.sub(r"[^A-Za-z0-9]", "", str(value or "")).upper()
 
 
-def _integer_charge(value: float, *, label: str, tolerance: float = 5.0e-3) -> int:
+def _integer_charge(value: float, *, label: str, tolerance: float = CO_ALCHEMICAL_CHARGE_TOLERANCE) -> int:
     rounded = int(round(float(value)))
     if abs(float(value) - rounded) > tolerance:
         raise ValueError(
@@ -425,6 +427,10 @@ def _co_alchemical_ion_inputs(ctx: BuildContext) -> dict[str, Any]:
         )
 
     return {
+        "selection_method": CO_ALCHEMICAL_ION_SELECTION_METHOD,
+        "restart_sha256": (
+            _file_sha256(window_dir / "full.inpcrd") if (window_dir / "full.inpcrd").is_file() else None
+        ),
         "topology": topology_path.name,
         "pdb": pdb_path.name,
         "topology_sha256": _file_sha256(topology_path),
@@ -467,7 +473,7 @@ def _build_co_alchemical_ion_manifest(ctx: BuildContext, inputs: dict[str, Any])
         label=f"Ligand {mol}",
     )
     system_charge_raw = sum(float(atom.charge) for atom in parm.atoms)
-    if abs(system_charge_raw) > 5.0e-3:
+    if abs(system_charge_raw) > CO_ALCHEMICAL_CHARGE_TOLERANCE:
         raise ValueError(
             "The opposite-counterion co-annihilation scheme requires a neutral "
             f"starting topology, but {topology_path} has charge "
@@ -477,9 +483,9 @@ def _build_co_alchemical_ion_manifest(ctx: BuildContext, inputs: dict[str, Any])
     manifest: dict[str, Any] = {
         "schema_version": 1,
         "strategy": "opposite-counterion-co-annihilation",
-        "selection_method": CO_ALCHEMICAL_ION_SELECTION_METHOD,
         "component": str(ctx.comp),
         "ligand_resname": mol,
+        "ligand_residue_index": int(ligand_residues[0].idx) + 1,
         "ligand_charge": ligand_charge,
         "ligand_charge_raw": ligand_charge_raw,
         "system_charge_raw": system_charge_raw,
@@ -546,18 +552,27 @@ def _build_co_alchemical_ion_manifest(ctx: BuildContext, inputs: dict[str, Any])
         solute_indices.extend(int(atom.idx) for atom in residue.atoms)
     if not solute_indices:
         raise ValueError(f"No solute atoms were found in {pdb_path}.")
-    solute = universe.atoms[solute_indices]
-    manifest["distance_reference_atom_count"] = len(solute_indices)
-    box = universe.dimensions
-    if (
-        box is None
-        or len(box) < 6
-        or not np.all(np.asarray(box[:3], dtype=float) > 0)
-        or not np.all(np.asarray(box[3:6], dtype=float) > 0)
-    ):
-        box = None
+    # full.inpcrd supplies the Amber coordinates and triclinic cell together.
+    # Older scaffolds may only have the PDB coordinates and its CRYST1 record.
+    coordinate_source = window_dir / "full.inpcrd"
+    if coordinate_source.is_file():
+        restart = pmd.amber.Rst7.open(str(coordinate_source))
+        if restart.natom != len(parm.atoms):
+            raise ValueError(f"Co-alchemical ion topology/restart atom counts differ in {window_dir}.")
+        positions = np.asarray(restart.coordinates).reshape(restart.natom, 3)
+        cell = restart.box
     else:
-        box = np.asarray(box[:6], dtype=float)
+        coordinate_source = pdb_path
+        positions = universe.atoms.positions
+        cell = universe.dimensions
+    box = np.asarray(cell, dtype=float)
+    if (box.shape != (6,) or not np.isfinite(box).all()
+            or np.linalg.det(triclinic_vectors(box)) <= 0):
+        raise ValueError(f"Co-alchemical ion selection requires a valid periodic cell in {coordinate_source}.")
+    if not np.isfinite(positions).all():
+        raise ValueError(f"Nonfinite co-alchemical ion coordinates in {coordinate_source}.")
+    solute_positions = positions[solute_indices]
+    manifest["distance_reference_atom_count"] = len(solute_indices)
 
     ligand_atoms = ligand_residues[0].atoms
     ligand_reference_indices = [
@@ -568,13 +583,14 @@ def _build_co_alchemical_ion_manifest(ctx: BuildContext, inputs: dict[str, Any])
     if not ligand_reference_indices:
         ligand_reference_indices = [int(atom.idx) for atom in ligand_atoms]
     ligand_reference = _periodic_centroid(
-        universe.atoms[ligand_reference_indices].positions,
+        positions[ligand_reference_indices],
         box,
     )
     manifest.update(
         {
-            "selection_periodic": box is not None,
-            "selection_box": box.tolist() if box is not None else None,
+            "selection_periodic": True,
+            "selection_coordinates": coordinate_source.name,
+            "selection_box": box.tolist(),
             "selection_reference": "ligand-heavy-atom-centroid",
             "selection_reference_position": ligand_reference.tolist(),
         }
@@ -599,15 +615,14 @@ def _build_co_alchemical_ion_manifest(ctx: BuildContext, inputs: dict[str, Any])
         )
         if residue_charge == 0:
             continue
-        ion_positions = universe.atoms[atom_indices_zero].positions
+        ion_positions = positions[atom_indices_zero]
         representative_position = _periodic_centroid(ion_positions, box)
         displacement = representative_position - ligand_reference
-        if box is not None:
-            displacement = minimize_vectors(displacement.reshape(1, 3), box)[0]
+        displacement = minimize_vectors(displacement.reshape(1, 3), box)[0]
         distance = float(
             distance_array(
                 ion_positions,
-                solute.positions,
+                solute_positions,
                 box=box,
             ).min()
         )
@@ -652,6 +667,14 @@ def _build_co_alchemical_ion_manifest(ctx: BuildContext, inputs: dict[str, Any])
             f"{ligand_charge:+d}, selected ions {selected_charge:+d}."
         )
 
+    region_charge_raw = ligand_charge_raw + sum(record["charge"] for record in selected)
+    decoupled_charge = system_charge_raw - region_charge_raw
+    if max(abs(region_charge_raw), abs(decoupled_charge)) > CO_ALCHEMICAL_CHARGE_TOLERANCE:
+        raise ValueError(
+            f"Co-alchemical raw partial charges are inconsistent with a neutral path: "
+            f"TI group {region_charge_raw:+.8f}, decoupled system {decoupled_charge:+.8f}."
+        )
+
     selection_metrics = _counterion_selection_metrics(selected, box=box)
     min_pairwise_distance = selection_metrics["selected_min_pairwise_distance"]
     if (
@@ -688,6 +711,8 @@ def _build_co_alchemical_ion_manifest(ctx: BuildContext, inputs: dict[str, Any])
             "selected_atom_mask": f"@{format_ranges(selected_indices)}",
             "selected_charge": selected_charge,
             "ti_region_charge": region_charge,
+            "ti_region_charge_raw": region_charge_raw,
+            "decoupled_system_charge_raw": decoupled_charge,
             **selection_metrics,
         }
     )
@@ -834,6 +859,12 @@ def _apply_co_alchemical_ti_masks(
     """Co-annihilate the ligand and its opposite-charge counterion."""
     if selection is None:
         return
+    expected_residue = selection.get("ligand_residue_index")
+    if expected_residue is not None and ligand_mask != f":{expected_residue}":
+        raise ValueError(
+            f"Alchemical ligand mask {ligand_mask} in {mdin_path} differs from "
+            f"the charge-validated Amber residue :{expected_residue}."
+        )
     ion_mask = str(selection["selected_atom_mask"])
     combined_mask = f"{ligand_mask} | {ion_mask}"
     text = mdin_path.read_text()

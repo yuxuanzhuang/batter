@@ -122,9 +122,10 @@ def analyze_handler(step: Step, system: SimSystem, params: Dict[str, Any]) -> Ex
 
     # RBFE pair analysis is currently x-component only.
     if is_rbfe_pair:
+        if rocklin_correction:
+            raise ValueError("The ligand charging Rocklin correction does not apply to an RBFE pair.")
         if (fe_root / "x").exists():
             components = ["x"]
-        rocklin_correction = False
 
     # Optional: analysis start step override; else use config default
     sim_start_step = int(payload.get("analysis_start_step", sim_start_step or 0))
@@ -162,6 +163,11 @@ def analyze_handler(step: Step, system: SimSystem, params: Dict[str, Any]) -> Ex
             n_bootstraps=sim_n_bootstraps,
             dt=sim_dt,
             ntwx=sim_ntwx,
+            membrane=bool(
+                getattr(sim_cfg, "lipid_mol", ()) or getattr(sim_cfg, "membrane_simulation", False)
+            ),
+            dec_method=getattr(sim_cfg, "dec_method", None),
+            mobile_ions=(getattr(sim_cfg, "cation", "Na+"), getattr(sim_cfg, "anion", "Cl-")),
         )
     except Exception as e:
         logger.error(f"[analyze:{lig}] Analysis failed: {e}")

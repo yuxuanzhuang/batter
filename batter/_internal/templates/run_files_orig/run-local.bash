@@ -411,10 +411,9 @@ fi
 last_rst="$rst_in"
 win_00=../COMPONENT00
 production_reference="${win_00}/eq.rst7"
-if [[ "COMPONENT" == "y" ]]; then
-    # Ligand-only windows restrain their dummy frame. Dynamic-lambda seeding
-    # gives each endpoint a distinct dummy-frame position, so using y00 as a
-    # cross-window reference injects a large artificial restraint energy.
+if [[ "COMPONENT" == "y" ]] && ! grep -Fxq 'Co-alchemical ion positional restraint' "$tmpl"; then
+    # A dummy-only solvent leg can follow its seed frame. Charged legs also
+    # restrain an interacting ion and must use one reference across lambdas.
     production_reference="$production_initial_rst"
 fi
 
@@ -443,6 +442,8 @@ if (( remaining_steps > 0 )); then
     echo "[INFO] Running segment $((seg_idx + 1)) -> ${out_tag}.out for ${run_steps} steps (${run_ps} ps); restart_in=$rst_in"
 
     write_mdin_current "$tmpl" "$run_steps" "$first_run" "$mdin_current" "$retry" "$start_ps" "$cmass_file" > "$mdin_current"
+
+    check_production_restraint_reference "$mdin_current" "$production_reference" "." || exit 1
 
     # Preflight: must be able to write restart output in this directory
     : > .write_test.$$ 2>/dev/null || {

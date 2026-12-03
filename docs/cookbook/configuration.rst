@@ -316,6 +316,18 @@ Traditional ``protocol: dd`` uses separate charge and Lennard–Jones legs.
 Setting ``rocklin_correction: no`` in that protocol leaves the charge
 change uncompensated.
 
+Co-ion selection uses minimum-image distances (最小镜像距离) in the
+periodic cell (周期晶胞). The preferred ion–solute separation is 15 Å
+at setup, with a 10 Å minimum. A Cartesian positional restraint
+(笛卡尔位置约束) of 10 kcal/mol/Å² then tethers each selected ion to its
+window-zero reference coordinates. The solute can move relative to this
+reference during production. Check the ion–solute separation in the
+trajectory when the solvent environment differs between binding and solvent
+legs. In historical runs, different reference filenames may contain identical
+ion coordinates. If the recorded co-ion centers differ, reanalysis requires
+cross-state restraint energies (跨态约束能) or new sampling with one common
+reference. A missing reference leaves the historical centers unverified.
+
 For soluble binding systems, ``fe_sim.rocklin_correction: yes`` selects
 the Rocklin finite-size correction (有限尺寸校正). The contribution to
 binding is the bound charging correction minus the solvent charging

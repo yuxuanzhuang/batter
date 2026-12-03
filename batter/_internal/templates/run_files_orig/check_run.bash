@@ -2239,6 +2239,19 @@ mdin_cap_dumpfreq_to_nstlim() {
     '
 }
 
+# Amber group restraints use the coordinates passed via -ref even on restart.
+check_production_restraint_reference() {
+    local mdin=$1 reference=$2 window=$3
+    if grep -Eiq '(^|[&,[:space:]])ntr[[:space:]]*=[[:space:]]*1([,[:space:]/!]|$)' "$mdin" && [[ ! -s "$reference" ]]; then
+        echo "[ERROR] Missing positional restraint reference $reference required by $mdin." >&2
+        return 1
+    fi
+    if grep -Fxq 'Co-alchemical ion positional restraint' "$mdin" &&
+        { compgen -G "$window/md-[0-9]*.out" >/dev/null || compgen -G "$window/mdin-[0-9]*.out" >/dev/null; }; then
+        python3 ./amber_controls.py "$mdin" "$reference" "$window" || return 1
+    fi
+}
+
 can_skip_short_final_tail() {
     local total_ps=$1
     local current_ps=$2

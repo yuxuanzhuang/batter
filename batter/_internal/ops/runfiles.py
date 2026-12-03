@@ -152,6 +152,9 @@ def write_fe_run_file(
     out_check = dst_dir / "check_run.bash"
     out_check.write_text(tpl_check.read_text())
     os.chmod(out_check, 0o755)
+    if comp in {"z", "y"}:
+        shutil.copyfile(Path(__file__).resolve().parents[2] / "utils/amber_controls.py",
+                        dst_dir / "amber_controls.py")
 
     # -------- run-local.bash (replace NWINDOWS/COMPONENT)
     out_local = dst_dir / "run-local.bash"

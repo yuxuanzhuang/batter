@@ -34,7 +34,10 @@ import seaborn as sns
 import matplotlib.pyplot as plt
 
 from batter.utils import run_with_log, cpptraj
-from batter.utils.amber_controls import amber_positional_controls, legacy_seed_has_preparation_restraints
+from batter.utils.amber_controls import (
+    amber_positional_controls, coion_reference_observation, compare_coion_references,
+    legacy_seed_has_preparation_restraints,
+)
 from batter.config.defaults import DEFAULT_N_BOOTSTRAPS
 from batter.analysis.utils import exclude_outliers
 
@@ -348,6 +351,7 @@ class FEAnalysisBase(ABC):
             "bootstrap_sample_counts",
             "bootstrap_warning",
             "dd_solvent_restraint_evidence",
+            "coion_reference_evidence",
         ):
             if key in self.results:
                 payload[key] = self.results[key]
@@ -738,7 +742,7 @@ class MBARAnalysis(FEAnalysisBase):
 
     def _cache_settings(self) -> dict:
         return {
-            "parser_version": 3,
+            "parser_version": 4,
             "analyzer": type(self).__name__,
             "component": self.component,
             "windows": list(self.windows),
@@ -758,8 +762,14 @@ class MBARAnalysis(FEAnalysisBase):
             solvent_evidence = _combine_dd_solvent_evidence(
                 df.attrs["dd_solvent_restraint_evidence"] for df in df_list
             )
+        coion_observations = [
+            observation for frame in df_list for observation in frame.attrs.pop("coion_observations", [])
+        ]
+        coion_evidence = compare_coion_references(coion_observations)
         df_list, equilibration = self._apply_global_equilibration(df_list)
         for df in df_list:
+            if coion_observations:
+                df.attrs["coion_reference_evidence"] = coion_evidence
             if solvent_evidence:
                 # alchemlyb requires all windows to carry identical attributes.
                 df.attrs["dd_solvent_restraint_evidence"] = solvent_evidence
@@ -915,6 +925,17 @@ class MBARAnalysis(FEAnalysisBase):
                 for df in cached
             ):
                 df_list = cached
+                if cached and "coion_reference_evidence" in cached[0].attrs:
+                    previous = cached[0].attrs["coion_reference_evidence"]
+                    observations = []
+                    for name in previous["verified"] + previous["unverified"]:
+                        old_path = Path(name)
+                        mdout = Path(self.comp_folder) / old_path.parent.name / old_path.name
+                        observed = coion_reference_observation(mdout) if mdout.is_file() else None
+                        observations.append(observed or {"input": str(mdout), "centers": None})
+                    evidence = compare_coion_references(observations)
+                    for frame in cached:
+                        frame.attrs["coion_reference_evidence"] = evidence
                 logger.debug(f"[MBARAnalysis] Loaded cached data from {pkl}")
             else:
                 logger.info(f"[MBARAnalysis] Rebuilding incompatible parsed data in {pkl}")
@@ -937,6 +958,11 @@ class MBARAnalysis(FEAnalysisBase):
                     "release correction for Cartesian restraints.",
                     evidence["position_restrained"],
                 )
+        if df_list and "coion_reference_evidence" in df_list[0].attrs:
+            evidence = df_list[0].attrs["coion_reference_evidence"]
+            self.results["coion_reference_evidence"] = evidence
+            if evidence["unverified"]:
+                logger.warning("Unverified co-ion reference coordinates for {}.", evidence["unverified"])
         self._data_list = df_list
         # get reduced df_list by substracting the reference U from the lambda simulation
         self._data_list = [df.subtract(df.iloc[:, i], axis=0) for i, df in enumerate(self._data_list)]
@@ -1106,6 +1132,7 @@ class MBARAnalysis(FEAnalysisBase):
 
         dfs = []
         solvent_observations = []
+        coion_observations = []
         origin = None
         with SilenceAlchemlybOnly():
             for fn in mdouts:
@@ -1124,8 +1151,14 @@ class MBARAnalysis(FEAnalysisBase):
                 if not df_part.empty:
                     if not dfs:
                         origin, _ = _amber_segment_clock(Path(fn))
+                    cutoff = (origin or 0.0) + analysis_start_step * dt
+                    if component in {"y", "z"} and (
+                        not analysis_start_step or np.any(MBARAnalysis._time_values(df_part) > cutoff)
+                    ):
+                        observed = coion_reference_observation(Path(fn))
+                        if observed is not None:
+                            coion_observations.append(observed)
                     if component in {"f", "w"}:
-                        cutoff = (origin or 0.0) + analysis_start_step * dt
                         if not analysis_start_step or np.any(MBARAnalysis._time_values(df_part) > cutoff):
                             # GROUP-card conversion removes restraintmask from the
                             # namelist but leaves ntr=1. The executed mdout takes
@@ -1170,6 +1203,8 @@ class MBARAnalysis(FEAnalysisBase):
         # ref = df.iloc[:, win_i]
         # df = df.subtract(ref, axis=0)
 
+        if coion_observations:
+            df.attrs["coion_observations"] = coion_observations
         if solvent_evidence:
             df.attrs["dd_solvent_restraint_evidence"] = solvent_evidence
         logger.debug(
@@ -1812,6 +1847,9 @@ def analyze_lig_task(
     n_bootstraps: int = DEFAULT_N_BOOTSTRAPS,
     dt: float = 0.0,
     ntwx: int = 0,
+    membrane: bool = False,
+    dec_method: str | None = None,
+    mobile_ions: tuple[str, str] = ("Na+", "Cl-"),
 ):
     """
     Analyze one lig under lig_path for the requested components.
@@ -1821,6 +1859,7 @@ def analyze_lig_task(
     results_entries: List[str] = []
     LEN_FE_TIMESERIES = 10
     solvent_legs = {}
+    rocklin_legs = {}
 
     try:
         fe_values: List[float] = []
@@ -1903,6 +1942,28 @@ def analyze_lig_task(
                     disangfile,
                     count,
                 )
+
+        if rocklin_correction:
+            from .rocklin import component_charging_correction
+
+            if membrane:
+                raise ValueError("Rocklin correction is unsupported for membrane simulations.")
+            charge_legs = [c for c in components if c in {"z", "y", "e", "f"}]
+            if not charge_legs or (
+                dec_method == "sdr" and any(c != "y" for c in charge_legs)
+            ):
+                raise ValueError("Rocklin requires an aqueous net-charge-changing ligand decoupling leg.")
+            for comp in charge_legs:
+                leg = component_charging_correction(
+                    lig_path, comp, mol, temperature, water_model, mobile_ions=mobile_ions
+                )
+                # rocklinc corrects charging. Amber samples decoupling in every charge leg.
+                leg["contribution_kcal_mol"] = (
+                    -COMPONENT_DIRECTION_DICT[comp] * leg["charging_kcal_mol"]
+                )
+                rocklin_legs[comp] = leg
+            if len({leg["ligand_charge_e"] for leg in rocklin_legs.values()}) > 1:
+                raise ValueError("The complex and solvent Rocklin endpoints have different ligand charges.")
 
         # Analytical Boresch (if present)
         if "v" in components:
@@ -2050,6 +2111,13 @@ def analyze_lig_task(
                 fe_ts_backward_err2[:n] += ts[:n, 1] ** 2
         fe_ts_backward_err = np.sqrt(fe_ts_backward_err2)
 
+        if rocklin_legs:
+            corr = sum(leg["contribution_kcal_mol"] for leg in rocklin_legs.values())
+            fe_value += corr
+            fe_ts_val += corr
+            fe_ts_backward_val += corr
+            results_entries.append(f"Rocklin\t{corr:.2f}\t0.00")
+
     except Exception as e:
         logger.error(f"Error during FE analysis for {lig}: {e}")
         if raise_on_error:
@@ -2060,45 +2128,6 @@ def analyze_lig_task(
         fe_ts_err = np.zeros(LEN_FE_TIMESERIES) * np.nan
         fe_ts_backward_val = np.zeros(LEN_FE_TIMESERIES) * np.nan
         fe_ts_backward_err = np.zeros(LEN_FE_TIMESERIES) * np.nan
-
-    # Optional Rocklin correction (component 'y')
-    if rocklin_correction and "y" in components:
-        from .rocklin import run_rocklin_correction
-
-        universe = mda.Universe(
-            f"{lig_path}/y/y-1/full.prmtop",
-            f"{lig_path}/y/y-1/eq_output.pdb",
-        )
-        box = universe.dimensions[:3]
-        lig_ag = universe.select_atoms(f"resname {mol}")
-        if len(lig_ag) == 0:
-            raise ValueError(
-                f"No ligand atoms found for Rocklin correction with resname {mol}"
-            )
-        lig_netq = int(round(lig_ag.total_charge()))
-        other_ag = universe.atoms - lig_ag
-        other_netq = int(round(other_ag.total_charge()))
-        if lig_netq == 0:
-            logger.debug(
-                f"Rocklin correction skipped: ligand netq={lig_netq}, other netq={other_netq}"
-            )
-        if lig_netq != 0:
-            logger.debug(
-                f"Rocklin correction with ligand netq={lig_netq}, other netq={other_netq}"
-            )
-            corr = run_rocklin_correction(
-                universe=universe,
-                mol_name=mol,
-                box=box,
-                lig_netq=lig_netq,
-                other_netq=other_netq,
-                temp=temperature,
-                water_model=water_model,
-            )
-            fe_value += corr
-            results_entries.append(f"Rocklin\t{corr:.2f}\t0.00")
-            fe_ts_val += corr
-            fe_ts_backward_val += corr
 
     results_entries.append(f"Total\t{fe_value:.2f}\t{fe_std:.2f}")
     with open(f"{lig_path}/Results/Results.dat", "w") as f:
@@ -2126,6 +2155,7 @@ def analyze_lig_task(
                 "backward_fe_value": fe_ts_backward_val.tolist(),
                 "backward_fe_std": fe_ts_backward_err.tolist(),
                 "components": component_timeseries,
+                **({"rocklin": rocklin_legs} if rocklin_legs else {}),
                 **({"dd_solvent_restraint_evidence": solvent_legs} if solvent_legs else {}),
             },
             f,

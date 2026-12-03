@@ -50,6 +50,10 @@ def prepare_batch_component(
         except Exception:
             pass
         out.append(check_dst)
+        if comp in {"z", "y"}:
+            guard = comp_dir / "amber_controls.py"
+            guard.write_bytes((Path(__file__).resolve().parents[2] / "utils/amber_controls.py").read_bytes())
+            out.append(guard)
     else:
         logger.warning(f"[batch] Missing check_run template at {CHECK_TEMPLATE}")
 

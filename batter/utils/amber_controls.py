@@ -1,5 +1,9 @@
 """Read executed Amber controls from molecular dynamics output headers."""
 
+from __future__ import annotations
+
+from functools import lru_cache
+import math
 from pathlib import Path
 import re
 
@@ -8,7 +12,7 @@ import re
 # comments outside strings from the echoed Fortran namelist.
 _QUOTED_OR_COMMENT = re.compile(r"""('[^']*'|"[^"]*")|!.*""")
 _CONTROL_FIELD = re.compile(
-    r"\b(irest|ntr|restraintmask|restraint_wt|timask1|timask2)\s*=\s*"
+    r"\b(irest|ntr|restraintmask|restraint_wt|timask1|timask2|crgmask)\s*=\s*"
     r"""(?:'([^']*)'|"([^"]*)"|([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[EeDd][+-]?\d+)?))""",
     re.IGNORECASE,
 )
@@ -55,3 +59,125 @@ def legacy_seed_has_preparation_restraints(win_dir: Path) -> bool:
         final.get("ntr") == "1" and bool(initial.get("restraintmask")) and "restraintmask" in final
         and final["restraintmask"] != initial["restraintmask"]
     )
+
+
+def coion_reference_observation(mdin: Path, reference: Path | None = None) -> dict | None:
+    """Read BATTER's executed co-ion group and its Cartesian reference positions."""
+    header = amber_control_header(mdin)
+    title = "Co-alchemical ion positional restraint"
+    if title not in header or amber_positional_controls(mdin).get("ntr") != "1":
+        return None
+    observation = {"input": str(mdin), "centers": None}
+    if reference is None:
+        match = re.search(r"^\s*\|\s*REFC:\s*(\S+)", header, re.MULTILINE)
+        if not match:
+            return observation
+        reference = Path(match[1])
+        # Groupfiles run from the component directory. Independent windows
+        # record paths relative to themselves, usually ../z00/eq.rst7.
+        window = mdin.resolve().parent
+        if not reference.is_absolute():
+            grouped = re.fullmatch(r"[yz]\d+", reference.parts[0])
+            reference = (window.parent if grouped else window) / reference
+    observation["reference"] = str(reference)
+    # Restrict this audit to the known, explicitly weighted co-ion group.
+    group = re.search(rf"^\s*{title}\s*\n\s*([\d.EeDd+-]+)\s*\n((?:\s*ATOM [\d \t]+\n)+)\s*END\b",
+                      header, re.MULTILINE)
+    if not group or not reference.is_file():
+        return observation
+    indices = set()
+    for card in group[2].strip().splitlines():
+        pairs = [int(value) for value in card.split()[1:]]
+        if len(pairs) % 2 or any(a < 1 or b < a for a, b in zip(pairs[::2], pairs[1::2])):
+            return observation
+        for start, end in zip(pairs[::2], pairs[1::2]):
+            indices.update(range(start, end + 1))
+    if not indices:
+        return observation
+    try:
+        positions = _coion_positions(reference, tuple(sorted(indices)), reference.stat().st_mtime_ns)
+        weight = float(group[1].lower().replace("d", "e"))
+        if weight <= 0 or not all(math.isfinite(v) for xyz in positions for v in xyz):
+            return observation
+    except (ImportError, OSError, IndexError, TypeError, ValueError, KeyError, StopIteration):
+        return observation
+    observation["centers"] = [(idx, weight, *xyz) for idx, xyz in zip(sorted(indices), positions)]
+    return observation
+
+
+@lru_cache(maxsize=64)
+def _coion_positions(path: Path, indices: tuple[int, ...], mtime_ns: int) -> tuple:
+    """Read selected Amber ASCII or NetCDF restart positions in angstroms."""
+    with path.open("rb") as stream:
+        signature = stream.read(4)
+    if signature.startswith((b"CDF", b"\x89HDF")):
+        try:
+            from netCDF4 import Dataset
+            source = Dataset(path)
+        except ImportError:
+            from scipy.io import netcdf_file
+            source = netcdf_file(path, mmap=False)
+        with source as dataset:
+            coordinates = dataset.variables["coordinates"]
+            return tuple(tuple(map(float, coordinates[i - 1, :])) for i in indices)
+    # A formatted Amber restart stores six 12-character fields per line.
+    with path.open() as stream:
+        next(stream)
+        natom = int(next(stream).split()[0])
+        if indices[-1] > natom:
+            raise ValueError("Reference atom index exceeds restart atom count")
+        wanted = set(indices)
+        selected = []
+        for row, line in enumerate(stream):
+            for offset in (0, 1):
+                atom = 2 * row + offset + 1
+                if atom in wanted:
+                    start = offset * 36
+                    selected.append(tuple(float(line[start + n:start + n + 12]) for n in (0, 12, 24)))
+                if atom == indices[-1]:
+                    return tuple(selected)
+        raise ValueError("Truncated reference coordinates")
+
+
+def compare_coion_references(observations) -> dict:
+    """Reject proven changes to co-ion centers, preserving unverified evidence."""
+    previous = None
+    unverified = []
+    verified = []
+    for obs in observations:
+        if obs is None:
+            continue
+        if obs["centers"] is None:
+            unverified.append(obs["input"])
+            continue
+        if previous is not None:
+            a, b = previous["centers"], obs["centers"]
+            if len(a) != len(b) or any(
+                p[:2] != q[:2] or max(abs(v - w) for v, w in zip(p[2:], q[2:])) > 1e-5
+                for p, q in zip(a, b)
+            ):
+                raise ValueError(
+                    f"Incompatible co-ion positional restraint centers in {previous['input']} "
+                    f"({previous['reference']}) and {obs['input']} ({obs['reference']}). "
+                    "Use a common production reference or reevaluate the cross-state restraint energies."
+                )
+        previous = obs
+        verified.append(obs["input"])
+    return {"verified": verified, "unverified": unverified}
+
+
+if __name__ == "__main__":
+    import sys
+    planned, ref, window = map(Path, sys.argv[1:])
+    segments = sorted(p for p in window.glob("md*-*.out") if re.fullmatch(r"md(?:in)?-\d+\.out", p.name))
+    if legacy_seed_has_preparation_restraints(window):
+        segments = [p for p in segments if p.name != "mdin-00.out"]
+    try:
+        evidence = compare_coion_references([
+            coion_reference_observation(planned, ref),
+            *(coion_reference_observation(p) for p in segments),
+        ])
+    except ValueError as exc:
+        sys.exit(str(exc))
+    if evidence["unverified"]:
+        print(f"[WARN] Unverified co-ion reference coordinates: {evidence['unverified']}", file=sys.stderr)

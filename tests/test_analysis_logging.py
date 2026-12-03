@@ -1201,3 +1201,41 @@ def test_amber_positional_controls_preserve_force_and_ti_mask_evidence(tmp_path)
         "ntr": "1", "restraint_wt": "5.0D+01", "timask1": ":2", "timask2": ":3",
         "restraintmask": ":2&!@H=",
     }
+
+
+@pytest.mark.parametrize("format", ["netcdf", "ascii"])
+def test_coion_references_validate_retained_window_centers(tmp_path, monkeypatch, format):
+    from netCDF4 import Dataset
+
+    root = tmp_path / "y"
+    for idx, center in enumerate([17., 19.]):
+        win = root / f"y{idx:02d}"
+        win.mkdir(parents=True)
+        ref = win / "eq.rst7"
+        coords = [[0., 0., 0.], [center, 2., 3.]]
+        if format == "netcdf":
+            with Dataset(ref, "w", format="NETCDF3_CLASSIC") as ds:
+                ds.createDimension("atom", 2)
+                ds.createDimension("spatial", 3)
+                ds.createVariable("coordinates", "f8", ("atom", "spatial"))[:] = coords
+        else:
+            ref.write_text("reference\n2 0.0\n" + "".join(f"{v:12.7f}" for row in coords for v in row) + "\n")
+        (win / "md-01.out").write_text(
+            f"| REFC: y{idx:02d}/eq.rst7\n &cntrl\n ntr=1,\n /\n"
+            "Co-alchemical ion positional restraint\n10\nATOM 2 2\nEND\nEND\n"
+        )
+    monkeypatch.setattr(analysis_mod, "extract_u_nk", lambda *a, **k: _global_equil_window(np.arange(20), sampled_state=0))
+    monkeypatch.setattr(analysis_mod, "exclude_outliers", lambda df, iclam: df)
+    inputs = dict(lig_folder=str(tmp_path), component="y", windows=[0., 1.],
+                  temperature=300., dt=.004, detect_equil=False, n_jobs=1, load=False)
+    with pytest.raises(ValueError, match="Incompatible co-ion positional restraint centers"):
+        analysis_mod.MBARAnalysis(**inputs).get_mbar_data()
+    import shutil
+    shutil.copyfile(root / "y00/eq.rst7", root / "y01/eq.rst7")
+    ana = analysis_mod.MBARAnalysis(**inputs)
+    ana.get_mbar_data()
+    assert len(ana.results["coion_reference_evidence"]["verified"]) == 2
+    (root / "y01/eq.rst7").unlink()
+    ana = analysis_mod.MBARAnalysis(**{**inputs, "load": True})
+    ana.get_mbar_data()
+    assert ana.results["coion_reference_evidence"]["unverified"] == [str(root / "y01/md-01.out")]

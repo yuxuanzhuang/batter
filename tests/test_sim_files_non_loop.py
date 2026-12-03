@@ -661,6 +661,72 @@ def test_co_alchemical_manifest_validation_rejects_changed_topology(
         )
 
 
+def _write_ion_test_system(directory, residues, *, cell=None, restart=False):
+    parm = sim_files.pmd.Structure()
+    positions = []
+    for index, (name, element, charge, x) in enumerate(residues):
+        atom = sim_files.pmd.Atom(name=name, type=name, atomic_number=element,
+                                  charge=charge, mass=12.)
+        atom_type = sim_files.pmd.AtomType(name, index + 1, 12., element)
+        atom_type.set_lj_params(0.1, 2.)
+        atom.atom_type = atom_type
+        parm.add_atom(atom, name, index + 1)
+        positions.append((x, 0., 0.))
+    parm.coordinates = np.asarray(positions)
+    parm.box = cell
+    parm.save(str(directory / "full.prmtop"), overwrite=True)
+    parm.save(str(directory / "full.pdb"), overwrite=True)
+    if restart:
+        parm.save(str(directory / "full.inpcrd"), overwrite=True)
+
+
+@pytest.mark.parametrize("sign", [1, -1])
+def test_charged_selection_uses_amber_restart_periodic_cell_and_neutral_masks(tmp_path, sign):
+    counterion, coion = (("Cl-", 17), ("Na+", 11)) if sign == 1 else (("Na+", 11), ("Cl-", 17))
+    # In the 40 A cell, atom 2 lies two A from the ligand across the boundary.
+    residues = [("LIG", 6, sign, 1.), (*counterion, -sign, 39.),
+                (*coion, sign, 24.), (*counterion, -sign, 19.)]
+    _write_ion_test_system(tmp_path, residues, cell=[40.] * 3 + [90.] * 3, restart=True)
+    pdb = tmp_path / "full.pdb"
+    pdb.write_text("\n".join(line for line in pdb.read_text().splitlines() if not line.startswith("CRYST1")) + "\n")
+    ctx = SimpleNamespace(window_dir=tmp_path, comp="z", residue_name="LIG", win=-1,
+                          sim=SimpleNamespace(fe_type="uno_dd", dec_method="dd", rocklin_correction="no",
+                                              cation="Na+", anion="Cl-"))
+    selection = sim_files._co_alchemical_ion_selection(ctx)
+    assert selection["selection_coordinates"] == "full.inpcrd"
+    assert selection["selected_atom_indices"] == [4]
+    assert selection["selected_min_solute_distance"] == pytest.approx(18.)
+    assert abs(selection["ti_region_charge_raw"]) < 1e-6
+    assert abs(selection["decoupled_system_charge_raw"]) < 1e-6
+    mdin = tmp_path / "mdin"
+    mdin.write_text("&cntrl\n timask1=':1',\n scmask1=':1',\n timask2='',\n scmask2='',\n/\n")
+    with pytest.raises(ValueError, match="charge-validated Amber residue"):
+        sim_files._apply_co_alchemical_ti_masks(mdin, ligand_mask=":2", selection=selection)
+    sim_files._apply_co_alchemical_ti_masks(mdin, ligand_mask=":1", selection=selection)
+    parm = sim_files.pmd.load_file(str(tmp_path / "full.prmtop"))
+    for field in ("timask1", "scmask1"):
+        mask = re.search(rf"{field} = '([^']+)'", mdin.read_text()).group(1)
+        selected = sim_files.AmberMask(parm, mask).Selection()
+        assert selected == [1, 0, 0, 1]
+        for fraction in (0., 0.25, 0.5, 1.):
+            assert sum(a.charge * (1. - fraction * selected[a.idx]) for a in parm.atoms) == pytest.approx(0., abs=1e-6)
+    (tmp_path / "full.inpcrd").unlink()
+    with pytest.raises(ValueError, match="valid periodic cell"):
+        sim_files._co_alchemical_ion_selection(ctx)
+
+
+def test_charged_selection_rejects_residual_net_partial_charge(tmp_path):
+    # Each input rounds to an integer within 0.005 e, while the disappearing
+    # ligand/ion group leaves a larger net charge in the decoupled system.
+    residues = [("LIG", 6, 1.004, 0.), ("Cl-", 17, -0.996, 20.), ("OTH", 6, -0.008, 1.)]
+    _write_ion_test_system(tmp_path, residues, cell=[50.] * 3 + [90.] * 3)
+    ctx = SimpleNamespace(window_dir=tmp_path, comp="z", residue_name="LIG", win=-1,
+                          sim=SimpleNamespace(fe_type="uno_dd", dec_method="dd", rocklin_correction="no",
+                                              cation="Na+", anion="Cl-"))
+    with pytest.raises(ValueError, match="raw partial charges"):
+        sim_files._co_alchemical_ion_selection(ctx)
+
+
 @pytest.mark.parametrize("historical", [True, False])
 def test_co_alchemical_reuse_rechecks_ion_identity_and_allows_translation(tmp_path: Path, historical):
     sim = SimpleNamespace(fe_type="uno_dd", dec_method="dd", rocklin_correction="no",
@@ -670,20 +736,8 @@ def test_co_alchemical_reuse_rechecks_ion_identity_and_allows_translation(tmp_pa
                 ("Na+", 11, 1., 40.), ("Cl-", 17, -1., 20.)]
 
     def write_system(order, shift=0.):
-        parm = sim_files.pmd.Structure()
-        positions = []
-        for index in order:
-            name, element, charge, x = residues[index]
-            atom = sim_files.pmd.Atom(name=name, type=name, atomic_number=element,
-                                      charge=charge, mass=12.)
-            atom_type = sim_files.pmd.AtomType(name, index + 1, 12., element)
-            atom_type.set_lj_params(0.1, 2.)
-            atom.atom_type = atom_type
-            parm.add_atom(atom, name, len(positions) + 1)
-            positions.append((x + shift, 0., 0.))
-        parm.coordinates = np.asarray(positions)
-        parm.save(str(tmp_path / "full.prmtop"), overwrite=True)
-        parm.save(str(tmp_path / "full.pdb"), overwrite=True)
+        shifted = [(name, element, charge, x + shift) for name, element, charge, x in (residues[i] for i in order)]
+        _write_ion_test_system(tmp_path, shifted, cell=[100.] * 3 + [90.] * 3)
 
     write_system((0, 1, 2, 3))
     original = sim_files._co_alchemical_ion_selection(ctx)
