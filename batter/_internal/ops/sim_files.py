@@ -1541,7 +1541,8 @@ def _rbfe_handoff_restraint_mask(
     window_dir: Path,
     vac_pdb: Path,
     scmask: dict,
-    ref_resid: int,
+    ref_resids: tuple[int, int],
+    alt_resids: tuple[int, int],
     septop: bool,
 ) -> str:
     common_keys = (
@@ -1577,13 +1578,13 @@ def _rbfe_handoff_restraint_mask(
         )
         masks = _septop_guard_anchor_masks(
             guard_path,
-            ref_resids=(ref_resid, ref_resid + 1),
-            alt_resids=(ref_resid + 2, ref_resid + 3),
+            ref_resids=ref_resids,
+            alt_resids=alt_resids,
         )
     if not masks:
         masks = _first_heavy_atom_masks(
             vac_pdb,
-            (ref_resid, ref_resid + 1, ref_resid + 2, ref_resid + 3),
+            (*ref_resids, *alt_resids),
         )
         logger.warning(
             "[fe_handoff] RBFE common core/Boresch anchors were unavailable; "
@@ -2151,6 +2152,20 @@ def _force_x_mini_constraints(line: str) -> str:
     return line
 
 
+def _staged_sdr_minimizations(sim, window_dir):
+    if getattr(sim, "equilibration_profile", "batter") == "batter":
+        return
+    from batter._internal.ops.equil_profile import MIN_RMS
+
+    for name in ("mini.in", "mini_eq.in"):
+        path = window_dir / name
+        deck = path.read_text()
+        # Use the same unconstrained, force-based target as staged equilibration.
+        deck = re.sub(r"(?im)^(\s*nt[cf]\s*=\s*)\d+", r"\g<1>1", deck)
+        deck = re.sub(r"(?im)^(\s*maxcyc\s*=\s*)\d+", rf"\g<1>5000, drms={MIN_RMS:.9f}", deck)
+        path.write_text(deck)
+
+
 def _sub_write_fe_mini(src: Path, dst: Path, repl: dict[str, str]) -> None:
     text = Path(src).read_text()
     text = "".join(_force_fe_mini_constraints(line) for line in text.splitlines(True))
@@ -2412,7 +2427,7 @@ def _sim_files_d_sdr_charge_transfer(
     extra_fc: float,
 ) -> None:
     """Write ABFE_diff d-component inputs with charge-balanced SDR bookkeeping."""
-    if len(ligand_resids) < 3:
+    if len(ligand_resids) != 3:
         raise ValueError(
             "ABFE_diff d-component SDR charge-transfer requires three ligand "
             f"residues in {vac_pdb}: bound ligand, solvent alchemical "
@@ -2631,6 +2646,7 @@ def _sim_files_d_sdr_charge_transfer(
         "TypeRestBA, smooth_step2, symmetric, 1.0, 0.0\n"
     )
 
+    _staged_sdr_minimizations(sim, windows_dir)
     logger.debug(
         f"[sim_files_d] wrote charge-balanced SDR inputs in {windows_dir} "
         f"for win={win}, weight={weight:0.5f}, masks=:{mk1}/{mk2}/{mk3}"
@@ -2969,8 +2985,10 @@ def sim_files_z(ctx: BuildContext, lambdas: Sequence[float]) -> None:
         return
 
     if dec_method == "sdr":
-        mk1 = ref_resid
-        mk2 = mk1 + 1
+        if len(ligand_resids_ordered) != 2:
+            raise ValueError(f"SDR z requires one site and one bulk {mol!r} copy in {vac_pdb}.")
+        mk1, mk2 = ligand_resids_ordered
+        ref_lig_in_site_mask = f":{mk1}"
         template_mdin = amber_dir / "mdin-unorest"
         template_mini = amber_dir / "mini-unorest"
 
@@ -3349,6 +3367,8 @@ def sim_files_z(ctx: BuildContext, lambdas: Sequence[float]) -> None:
         "TypeRestBA, smooth_step2, symmetric, 1.0, 0.0\n"
     )
 
+    if dec_method == "sdr":
+        _staged_sdr_minimizations(sim, windows_dir)
     logger.debug(
         f"[sim_files_z] wrote mdin/mini/eq inputs in {windows_dir} for comp='{comp}', win={win}, weight={weight:0.5f}"
     )
@@ -3635,68 +3655,56 @@ def sim_files_x(ctx: BuildContext, lambdas: Sequence[float]) -> None:
         raise FileNotFoundError(f"Missing required file: {vac_pdb}")
     ntwprt_atoms = _fe_ntwprt_atom_count(windows_dir, all_atoms)
 
-    u = mda.Universe(vac_pdb.as_posix())
-    mol_ref_ag = u.select_atoms(f'resname {mol_ref}')
-    ref_resid = mol_ref_ag.resids[0]
-
-    lig_in_site_mask = f':{int(ref_resid)},{int(ref_resid)+2}'
-    mk1 = f':{int(ref_resid)},{int(ref_resid)+3}'
-    mk2 = f':{int(ref_resid)+1},{int(ref_resid)+2}'
-    # load scmask.json for scmk1, scmk2
+    # Each endpoint contains one copy at the site and one in bulk. Older
+    # preparations can have retained lipids, ions or cofactors between the
+    # reference and alternate residues in the full nonwater prefix.
     scmk_dict = json.loads((windows_dir.parent / "x-1" / "scmask.json").read_text())
-    scmk1_cc_solvent_indices = scmk_dict["scmk1_cc_solvent_indices"]
-    scmk2_cc_solvent_indices = scmk_dict["scmk2_cc_solvent_indices"]
-    if septop:
-        scmk1_cc_solvent_first_atom_mask = _first_residue_atom_mask(
-            vac_pdb, resid=int(ref_resid) + 3
-        )
-        scmk2_cc_solvent_first_atom_mask = _first_residue_atom_mask(
-            vac_pdb, resid=int(ref_resid) + 1
-        )
-    else:
-        if scmk1_cc_solvent_indices:
-            scmk1_cc_solvent_first_atom_mask = _first_absolute_atom_mask(
-                scmk1_cc_solvent_indices
-            )
-        else:
-            scmk1_cc_solvent_first_atom_mask = _first_residue_atom_mask(
-                vac_pdb, resid=int(ref_resid) + 3
-            )
-        if scmk2_cc_solvent_indices:
-            scmk2_cc_solvent_first_atom_mask = _first_absolute_atom_mask(
-                scmk2_cc_solvent_indices
-            )
-        else:
-            scmk2_cc_solvent_first_atom_mask = _first_residue_atom_mask(
-                vac_pdb, resid=int(ref_resid) + 1
-            )
-    ligand_cc_solvent_first_atom_mask = (
-        f"{scmk1_cc_solvent_first_atom_mask} | {scmk2_cc_solvent_first_atom_mask}"
-    )
-    scmk1_all_indice = scmk_dict['scmk1_all_indices']
-    scmk2_all_indice = scmk_dict['scmk2_all_indices']
-    scmk1_all_indice = indices_to_selection(scmk1_all_indice)
-    scmk2_all_indice = indices_to_selection(scmk2_all_indice)
+    universe = mda.Universe(vac_pdb.as_posix())
+    ref_copies = universe.select_atoms(f"resname {mol_ref}").residues
+    alt_copies = universe.select_atoms(f"resname {mol_alt}").residues
+    if mol_ref == mol_alt or len(ref_copies) != 2 or len(alt_copies) != 2:
+        raise ValueError(f"RBFE requires separate site and bulk copies of {mol_ref} and {mol_alt} in {vac_pdb}.")
+    ref_site, ref_bulk = ref_copies
+    alt_site, alt_bulk = alt_copies
+    ref_ids = (ref_site.resindex + 1, ref_bulk.resindex + 1)
+    alt_ids = (alt_site.resindex + 1, alt_bulk.resindex + 1)
+    lig_in_site_mask = f":{ref_ids[0]},{alt_ids[0]}"
+    mk1 = f":{ref_ids[0]},{alt_ids[1]}"
+    mk2 = f":{ref_ids[1]},{alt_ids[0]}"
 
-    #scmk1 = f'{scmk1_all_indice} & (!{scmk1_exclude_indice} | @H=)'
-    #scmk2 = f'{scmk2_all_indice} & (!{scmk2_exclude_indice} | @H=)'
+    for index, site, bulk in ((1, ref_site, alt_bulk), (2, alt_site, ref_bulk)):
+        site_atoms = set(site.atoms.indices + 1)
+        bulk_atoms = set(bulk.atoms.indices + 1)
+        if (set(scmk_dict[f"scmk{index}_all_indices"]) != site_atoms | bulk_atoms
+                or not set(scmk_dict[f"scmk{index}_cc_site_indices"]) <= site_atoms
+                or not set(scmk_dict[f"scmk{index}_cc_solvent_indices"]) <= bulk_atoms):
+            raise ValueError(f"RBFE endpoint {index} atom mapping disagrees with the ligand copies in {vac_pdb}.")
+
+    solvent_anchors = []
+    for index, residue in ((1, alt_bulk), (2, ref_bulk)):
+        mapped = scmk_dict[f"scmk{index}_cc_solvent_indices"]
+        heavy = [atom.index + 1 for atom in residue.atoms if not _atom_is_hydrogen(atom)]
+        if not heavy:
+            raise ValueError(f"No heavy atom for the bulk restraint of {residue.resname} in {vac_pdb}.")
+        candidates = [atom for atom in heavy if atom in mapped] if mapped and not septop else heavy
+        solvent_anchors.append(_first_absolute_atom_mask(candidates or heavy))
+    ligand_cc_solvent_first_atom_mask = " | ".join(solvent_anchors)
+    scmk1_all_indices = indices_to_selection(scmk_dict["scmk1_all_indices"])
+    scmk2_all_indices = indices_to_selection(scmk_dict["scmk2_all_indices"])
     if septop:
-        scmk1 = scmk1_all_indice
-        scmk2 = scmk2_all_indice
+        scmk1 = scmk1_all_indices
+        scmk2 = scmk2_all_indices
         # During pre-window equilibration, keep all four ligand copies close to
         # their staged poses. Production uses the lighter solvent-anchor mask
         # plus lambda-dependent Boresch restraints for the bound ligands.
-        eq_ligand_restraint_mask = (
-            f":{int(ref_resid)},{int(ref_resid)+1},"
-            f"{int(ref_resid)+2},{int(ref_resid)+3}"
-        )
+        eq_ligand_restraint_mask = ":" + ",".join(map(str, (*ref_ids, *alt_ids)))
     else:
         scmk1_exclude_indice = np.concatenate([
-                        scmk1_cc_solvent_indices,
+                        scmk_dict["scmk1_cc_solvent_indices"],
                         scmk_dict['scmk1_cc_site_indices']
         ])
         scmk2_exclude_indice = np.concatenate([
-            scmk2_cc_solvent_indices,
+            scmk_dict["scmk2_cc_solvent_indices"],
             scmk_dict['scmk2_cc_site_indices']
         ])
         scmk_common_core_indice = np.concatenate([
@@ -3706,11 +3714,11 @@ def sim_files_x(ctx: BuildContext, lambdas: Sequence[float]) -> None:
         scmk1_exclude_indice = indices_to_selection(scmk1_exclude_indice)
         scmk2_exclude_indice = indices_to_selection(scmk2_exclude_indice)
         scmk_common_core_indice = indices_to_selection(scmk_common_core_indice)
-        scmk1 = f'{scmk1_all_indice} & !{scmk1_exclude_indice}'
-        scmk2 = f'{scmk2_all_indice} & !{scmk2_exclude_indice}'
+        scmk1 = f'{scmk1_all_indices} & !{scmk1_exclude_indice}'
+        scmk2 = f'{scmk2_all_indices} & !{scmk2_exclude_indice}'
         eq_ligand_restraint_mask = scmk_common_core_indice
 
-    noshakemk = f':{int(ref_resid)},{int(ref_resid)+1},{int(ref_resid)+2},{int(ref_resid)+3}'
+    noshakemk = ":" + ",".join(map(str, (*ref_ids, *alt_ids)))
 
     amber_dir = ctx.amber_dir
     prmtop_for_masks = _find_prmtop_for_masks(windows_dir)
@@ -3812,7 +3820,8 @@ def sim_files_x(ctx: BuildContext, lambdas: Sequence[float]) -> None:
                 window_dir=windows_dir,
                 vac_pdb=vac_pdb,
                 scmask=scmk_dict,
-                ref_resid=int(ref_resid),
+                ref_resids=ref_ids,
+                alt_resids=alt_ids,
                 septop=septop,
             ),
             total_steps=n_steps_run,
@@ -3916,6 +3925,7 @@ def sim_files_x(ctx: BuildContext, lambdas: Sequence[float]) -> None:
             "TypeRestBA, smooth_step2, symmetric, 1.0, 0.0\n"
         )
 
+    _staged_sdr_minimizations(sim, windows_dir)
     logger.debug(
         f"[sim_files_x] wrote mdin/mini/eq inputs in {windows_dir} "
         f"for comp='x', win={ctx.win}, weight={weight:0.5f}"

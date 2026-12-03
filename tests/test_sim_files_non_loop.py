@@ -1242,7 +1242,8 @@ def test_septop_handoff_requires_four_mapped_atoms_before_using_core(
         window_dir=window_dir,
         vac_pdb=tmp_path / "missing.pdb",
         scmask=low_mapping,
-        ref_resid=5,
+        ref_resids=(5, 6),
+        alt_resids=(7, 8),
         septop=True,
     )
     core_mask = sim_files._rbfe_handoff_restraint_mask(
@@ -1255,7 +1256,8 @@ def test_septop_handoff_requires_four_mapped_atoms_before_using_core(
             "scmk2_cc_site_indices": [30, 31, 32, 33],
             "scmk2_cc_solvent_indices": [40, 41, 42, 43],
         },
-        ref_resid=5,
+        ref_resids=(5, 6),
+        alt_resids=(7, 8),
         septop=True,
     )
 
@@ -1942,12 +1944,12 @@ def test_sim_files_x_uses_first_atoms_for_solvent_ligand_position_restraints(
     (equil_dir / "scmask.json").write_text(
         json.dumps(
                 {
-                    "scmk1_all_indices": [3, 4, 5],
-                    "scmk1_cc_solvent_indices": [3],
-                    "scmk1_cc_site_indices": [4],
-                    "scmk2_all_indices": [6, 7, 8],
-                    "scmk2_cc_solvent_indices": [6],
-                    "scmk2_cc_site_indices": [7],
+                    "scmk1_all_indices": [3, 7, 8],
+                    "scmk1_cc_solvent_indices": [7],
+                    "scmk1_cc_site_indices": [3],
+                    "scmk2_all_indices": [4, 5, 6],
+                    "scmk2_cc_solvent_indices": [4],
+                    "scmk2_cc_site_indices": [6],
             }
         )
     )
@@ -2026,7 +2028,7 @@ def test_sim_files_x_uses_first_atoms_for_solvent_ligand_position_restraints(
     assert "nmropt = 1" in eq_text
     _assert_fe_handoff(windows_dir, steps=25_000, dum_weight=5.0)
 
-    assert "(:1-2 | @3 | @6) & !@H=" in template_text
+    assert "(:1-2 | @7 | @4) & !@H=" in template_text
     assert "ntwprt = 10" in template_text
 
     assert ":REF" in mini_text
@@ -2058,10 +2060,10 @@ def test_sim_files_x_septop_enables_lambda_dependent_boresch(
     (equil_dir / "scmask.json").write_text(
         json.dumps(
             {
-                "scmk1_all_indices": [10, 11, 12],
+                "scmk1_all_indices": [3, 7],
                 "scmk1_cc_solvent_indices": [],
                 "scmk1_cc_site_indices": [],
-                "scmk2_all_indices": [20, 21, 22],
+                "scmk2_all_indices": [4, 6],
                 "scmk2_cc_solvent_indices": [],
                 "scmk2_cc_site_indices": [],
             }
@@ -2072,8 +2074,9 @@ def test_sim_files_x_septop_enables_lambda_dependent_boresch(
         "ATOM      2  Pb  DUM A   2       1.000   0.000   0.000  1.00  0.00          PB\n"
         "ATOM      3  C1  REF A   3       2.000   0.000   0.000  1.00  0.00           C\n"
         "ATOM      4  C1  REF A   4       3.000   0.000   0.000  1.00  0.00           C\n"
-        "ATOM      5  C1  ALT A   5       4.000   0.000   0.000  1.00  0.00           C\n"
-        "ATOM      6  C1  ALT A   6       5.000   0.000   0.000  1.00  0.00           C\n"
+        "ATOM      5 Na+  Na+ A   5       2.000   2.000   3.000  1.00  0.00          NA\n"
+        "ATOM      6  C1  ALT A   6       4.000   0.000   0.000  1.00  0.00           C\n"
+        "ATOM      7  C1  ALT A   7       5.000   0.000   0.000  1.00  0.00           C\n"
         "END\n"
     )
     (amber_dir / "mdin-ex").write_text(
@@ -2127,6 +2130,8 @@ def test_sim_files_x_septop_enables_lambda_dependent_boresch(
     eq_text = (windows_dir / "eq.in").read_text()
     template_text = (windows_dir / "mdin-template").read_text()
 
+    assert "timask1 = ':3,7'" in template_text
+    assert "timask2 = ':4,6'" in template_text
     assert "nmropt = 1" in eq_text
     assert "gti_bat_sc      = 1" in eq_text
     assert "gti_bat_sc      = 1" in template_text
@@ -2137,14 +2142,14 @@ def test_sim_files_x_septop_enables_lambda_dependent_boresch(
     assert "  ntc = 2," in mini_text
     assert "  ntf = 2," in mini_eq_text
     assert "  ntc = 2," in mini_eq_text
-    assert "scmask1='@10-12'" in eq_text
-    assert "scmask2='@20-22'" in eq_text
-    assert "scmask1='@10-12'" in template_text
-    assert "scmask2='@20-22'" in template_text
+    assert "scmask1='@3,7'" in eq_text
+    assert "scmask2='@4,6'" in eq_text
+    assert "scmask1='@3,7'" in template_text
+    assert "scmask2='@4,6'" in template_text
     assert "restraintmask" not in eq_text
     assert "@CA" not in eq_text
     _assert_fe_handoff(windows_dir, steps=25_000, dum_weight=5.0)
-    assert "(:1-2 | @6 | @4) & !@H=" in template_text
+    assert "(:1-2 | @7 | @4) & !@H=" in template_text
     assert (windows_dir / "lambda.sch").read_text() == (
         "TypeRestBA, smooth_step2, symmetric, 1.0, 0.0\n"
     )
@@ -2158,3 +2163,64 @@ def test_non_loop_mask_uses_actual_amber_ids_after_multiple_caps(tmp_path, codes
         "ALA B 22 ALA 5\nALA B 23 ALA 6\nALA B 24 ALA 7\nALA B 25 ALA 8\nNME B 26 NME 9\n"
     )
     assert sim_files._resolve_non_loop_mask(ctx, shift=2) == ":6-9"
+
+
+def test_sampled_x_masks_reject_archived_solvent_substitution(tmp_path):
+    from batter.utils.sdr import validate_sampled_x_masks
+
+    window, scaffold = tmp_path / "x00", tmp_path / "x-1"
+    window.mkdir()
+    scaffold.mkdir()
+    records = [
+        f"ATOM  {i:5}  {atom:<3} {res:3} A{i:4}    {i:8.3f}{0:8.3f}{0:8.3f}  1.00  0.00           C"
+        for i, (res, atom) in enumerate(
+            [("DUM", "DU"), ("REF", "C1"), ("REF", "C1"), ("COF", "CA"),
+             ("ALT", "C1"), ("ALT", "C1")], 1
+        )
+    ]
+    (scaffold / "vac.pdb").write_text("\n".join([*records, "END"]) + "\n")
+    (scaffold / "scmask.json").write_text(json.dumps({
+        "scmk1_all_indices": [2, 6], "scmk2_all_indices": [3, 5],
+    }))
+    output = window / "md-01.out"
+    output.write_text("timask1=':2,6', timask2=':3,5', scmask1='@2,6', scmask2='@3,5'\n")
+    assert validate_sampled_x_masks(output)
+    output.write_text("timask1=':2,5', timask2=':3,4'\n")
+    with pytest.raises(ValueError, match="sampled RBFE masks"):
+        validate_sampled_x_masks(output)
+    output.write_text("timask1=':2,6', timask2=':3,5', scmask1='@4', scmask2='@3,5'\n")
+    with pytest.raises(ValueError, match="soft-core region"):
+        validate_sampled_x_masks(output)
+    output.write_text("timask1=':2,6'\n")
+    assert not validate_sampled_x_masks(output)
+
+
+def test_sdr_minimum_requires_both_executed_regions_and_honors_configured_drms(tmp_path):
+    from batter.utils.amber_controls import check_sdr_minimum, final_amber_minima
+
+    stored = (Path(__file__).parent / "data/fe_finished/executions/rep1/simulations/G1I/fe/z/z00/mini.in.out")
+    data = stored.read_text()
+    rows = final_amber_minima(data, ti=True)
+    assert len(rows) == 2
+    assert rows[0]["rms_kcal_mol_angstrom"] == pytest.approx(0.25043)
+    with pytest.raises(ValueError, match="one or both TI regions"):
+        final_amber_minima(data[:data.rindex("| TI region  2")], ti=True)
+    deck = tmp_path / "mini.in"
+    deck.write_text("&cntrl\n icfe=1, drms=0.239005736, /\n")
+    with pytest.raises(ValueError, match="RMS force"):
+        check_sdr_minimum(stored, deck)
+    deck.write_text("&cntrl\n icfe=1, /\n")
+    check_sdr_minimum(stored, deck)
+    first, second = data.rsplit("| TI region  2", 1)
+    with pytest.raises(ValueError, match="Invalid final energy or gradient"):
+        final_amber_minima(first+"| TI region  2"+second.replace("2.5043E-01", "NaN"), ti=True)
+
+
+def test_staged_sdr_minimizations_relax_hydrogens_and_target_force(tmp_path):
+    for name in ("mini.in", "mini_eq.in"):
+        (tmp_path / name).write_text("&cntrl\n  ntc=2,\n ntf = 2,\n maxcyc = 2000,\n/\n")
+    sim_files._staged_sdr_minimizations(SimpleNamespace(equilibration_profile="az_mdrun"), tmp_path)
+    for name in ("mini.in", "mini_eq.in"):
+        mdin = (tmp_path / name).read_text()
+        assert "ntc=1" in mdin and "ntf = 1" in mdin
+        assert "maxcyc = 5000, drms=0.239005736" in mdin

@@ -157,7 +157,8 @@ def write_fe_run_file(
     out_check = dst_dir / "check_run.bash"
     out_check.write_text(tpl_check.read_text())
     os.chmod(out_check, 0o755)
-    if comp in {"z", "y"}:
+    sdr = comp == "x" or (comp in {"z", "d"} and getattr(ctx.sim, "dec_method", None) == "sdr")
+    if sdr or comp in {"z", "y"}:
         shutil.copyfile(Path(__file__).resolve().parents[2] / "utils/amber_controls.py",
                         dst_dir / "amber_controls.py")
 
@@ -165,7 +166,8 @@ def write_fe_run_file(
     out_local = dst_dir / "run-local.bash"
     txt = tpl_local.read_text()
     txt = (
-        txt.replace("NWINDOWS", str(n_windows))
+        txt.replace("check_sdr_minimum=0 # __BATTER_SDR_MINIMUM__", f"check_sdr_minimum={int(sdr)}")
+           .replace("NWINDOWS", str(n_windows))
            .replace("COMPONENT", comp)
            .replace("LAMBDA_SET_LIST", lambda_string)
            .replace("LAMBDA_EQ_LIST", lambda_sim_string)

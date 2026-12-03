@@ -17,6 +17,7 @@ log_file="run.log"
 INPCRD="full.inpcrd"
 overwrite=${OVERWRITE:-0}
 only_eq=${ONLY_EQ:-0}
+check_sdr_minimum=0 # __BATTER_SDR_MINIMUM__
 skip_window_eq=${SKIP_WINDOW_EQ:-0}
 retry=${RETRY_COUNT:-${RETRY:-}}
 rerun_eq_steps_after_failure=${RERUN_EQ_STEPS_AFTER_FAILURE:-0}
@@ -122,9 +123,9 @@ if [[ $only_eq -eq 1 ]]; then
             run_rbfe_seed_minimization_cuda "$mini_input"
         fi
         check_sim_failure "RBFE minimization seed" "$log_file" mini.in.rst7
-        if ! check_min_energy "mini.in.out" -1000; then
-            echo "[WARN] CUDA RBFE minimization energy did not pass threshold; continuing from mini.in.rst7 without CPU minimization."
-        fi
+    fi
+    if [[ $check_sdr_minimum == 1 && ! -s eq.rst7 ]]; then
+        python amber_controls.py minimum mini.in.out mini.in || mark_failed_and_exit "[ERROR] SDR endpoint minimization failed before lambda seeding."
     fi
     # run one long equilbration with dynamically changed lambda value
     seed_eq_ran=0

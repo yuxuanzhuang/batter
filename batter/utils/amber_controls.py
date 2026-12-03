@@ -12,7 +12,7 @@ import re
 # comments outside strings from the echoed Fortran namelist.
 _QUOTED_OR_COMMENT = re.compile(r"""('[^']*'|"[^"]*")|!.*""")
 _CONTROL_FIELD = re.compile(
-    r"\b(irest|ntr|restraintmask|restraint_wt|timask1|timask2|crgmask)\s*=\s*"
+    r"\b(irest|ntr|restraintmask|restraint_wt|timask1|timask2|scmask1|scmask2|crgmask)\s*=\s*"
     r"""(?:'([^']*)'|"([^"]*)"|([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[EeDd][+-]?\d+)?))""",
     re.IGNORECASE,
 )
@@ -29,6 +29,51 @@ def amber_control_header(path: Path) -> str:
                 break
             lines.append(line)
     return "".join(lines)
+
+
+def final_amber_minima(mdout: str, *, ti: bool = False) -> list[dict]:
+    """Read every final energy and gradient, including both soft-core TI regions."""
+    _, marker, final = mdout.rpartition("FINAL RESULTS")
+    if not marker:
+        raise ValueError("Missing final Amber minimization summary.")
+    parts = re.split(r"^\s*\|\s*TI region\s+(\d+)\s*$", final, flags=re.MULTILINE)
+    labels = parts[1::2]
+    if (labels or ti) and labels != ["1", "2"]:
+        raise ValueError("Missing final Amber minimization summary for one or both TI regions.")
+    records = []
+    for section in (parts[2::2] if labels else [final]):
+        match = re.search(
+            r"^\s*NSTEP\s+ENERGY\s+RMS\s+GMAX\s+NAME\s+NUMBER\s*\n"
+            r"\s*(\d+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\d+)\s*$",
+            section, re.MULTILINE,
+        )
+        if match is None:
+            raise ValueError("Missing final Amber minimization summary.")
+        steps, potential, rms, gmax, name, index = match.groups()
+        energy, rms, gmax = (float(v.upper().replace("D", "E")) for v in (potential, rms, gmax))
+        if not all(math.isfinite(v) for v in (energy, rms, gmax)) or min(rms, gmax) < 0:
+            raise ValueError("Invalid final energy or gradient in Amber minimization.")
+        records.append(dict(steps=int(steps), energy_kcal_mol=energy, rms_kcal_mol_angstrom=rms,
+                            gmax_kcal_mol_angstrom=gmax, gmax_atom=name, gmax_atom_number=int(index)))
+    return records
+
+
+def check_sdr_minimum(mdout: Path, mdin: Path) -> None:
+    deck = mdin.read_text()
+    ti = bool(re.search(r"\bicfe\s*=\s*1\b", deck, re.I))
+    records = final_amber_minima(mdout.read_text(), ti=ti)
+    target = re.search(r"\bdrms\s*=\s*([.\d+EeDd-]+)", deck, re.I)
+    if target:
+        limit = float(target[1].upper().replace("D", "E"))
+        # Amber prints five significant figures in its final RMS field.
+        tolerance = 0.5 * 10 ** (math.floor(math.log10(limit)) - 4)
+        for result in records:
+            if result["rms_kcal_mol_angstrom"] > limit + tolerance:
+                raise ValueError(
+                    f"{mdout}: RMS force {result['rms_kcal_mol_angstrom']:g} exceeds "
+                    f"{limit:g} kcal/mol/Å (GMAX {result['gmax_kcal_mol_angstrom']:g}, "
+                    f"atom {result['gmax_atom_number']})."
+                )
 
 
 def amber_positional_controls(mdout: Path) -> dict[str, str]:
@@ -168,6 +213,12 @@ def compare_coion_references(observations) -> dict:
 
 if __name__ == "__main__":
     import sys
+    if sys.argv[1] == "minimum":
+        try:
+            check_sdr_minimum(*map(Path, sys.argv[2:]))
+        except (OSError, ValueError) as exc:
+            sys.exit(str(exc))
+        sys.exit(0)
     planned, ref, window = map(Path, sys.argv[1:])
     segments = sorted(p for p in window.glob("md*-*.out") if re.fullmatch(r"md(?:in)?-\d+\.out", p.name))
     if legacy_seed_has_preparation_restraints(window):

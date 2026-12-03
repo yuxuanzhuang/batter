@@ -768,48 +768,18 @@ amber_output_has_numeric_failure() {
     # Minimization may briefly print overflows while still recovering to a
     # usable restart. If Amber wrote FINAL RESULTS, judge the final state
     # instead of transient early minimization lines.
-    if awk '
-        /FINAL RESULTS/ {
-            final_start = NR
-        }
+    awk '
+        /FINAL RESULTS/ { bad=0 }
         {
-            lines[NR] = $0
-        }
-        END {
-            start = final_start ? final_start : 1
-            for (i = start; i <= NR; i++) {
-                line = tolower(lines[i])
-                if (line ~ /(^|[^[:alpha:]])(nan|infinity|inf)([^[:alpha:]]|$)/) {
-                    exit 0
-                }
+            line=tolower($0)
+            if (line ~ /(^|[^[:alpha:]])(nan|infinity|inf)([^[:alpha:]]|$)/ ||
+                line ~ /vlimit[[:space:]]+exceeded/ ||
+                $0 ~ /^[[:space:]]*(Etot|BOND|ANGLE|DIHED|1-4 NB|1-4 VDW|1-4 EEL|VDWAALS|EAMBER|SC_|lambda =).*\*\*\*\*\*/) {
+                bad=1
             }
-            exit 1
         }
-    ' "$output_file"; then
-        return 0
-    fi
-
-    if awk '
-        /FINAL RESULTS/ {
-            final_start = NR
-        }
-        {
-            lines[NR] = $0
-        }
-        END {
-            start = final_start ? final_start : 1
-            for (i = start; i <= NR; i++) {
-                if (lines[i] ~ /^[[:space:]]*(Etot|BOND|ANGLE|DIHED|1-4 NB|1-4 VDW|1-4 EEL|VDWAALS|EAMBER|SC_|lambda =).*\*\*\*\*\*/) {
-                    exit 0
-                }
-            }
-            exit 1
-        }
-    ' "$output_file"; then
-        return 0
-    fi
-
-    return 1
+        END { exit !bad }
+    ' "$output_file"
 }
 
 check_sim_failure() {

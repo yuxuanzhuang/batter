@@ -716,3 +716,26 @@ def test_coion_batch_resume_rejects_proven_distinct_historical_center(tmp_path):
     result = subprocess.run(["bash", script], cwd=root, env=env, capture_output=True, text=True)
     assert result.returncode == 0, result.stdout + result.stderr
     assert (w1 / "md-02.rst7").is_file()
+
+
+@pytest.mark.parametrize(
+    "script,template,failure",
+    [("run-local-batch.bash", "mdin-batch-template", "vlimit exceeded for step 8"),
+     ("run-local-remd.bash", "mdin-remd-template", "Etot = NaN")],
+)
+def test_grouped_sampling_rejects_silent_numeric_failure(tmp_path, script, template, failure):
+    directory, window, _ = _prepare_component(
+        tmp_path, script_name=script, template_name=template, total_steps=50_000, nstlim=5000,
+    )
+    engine = tmp_path / "pmemd.sh"
+    _write_success_pmemd_stub(engine)
+    with engine.open("r+") as stream:
+        stub = stream.read().replace('exit 0\n', f"echo '{failure}' >> z00/md-01.out\nexit 0\n")
+        stream.seek(0)
+        stream.write(stub)
+        stream.truncate()
+    env = dict(os.environ, PMEMD_MPI_EXEC=str(engine), MPI_EXEC="/bin/bash", MPI_FLAGS=" ", RETRY_COUNT="1")
+    result = subprocess.run(["bash", script], cwd=directory, env=env, text=True, capture_output=True)
+    assert result.returncode != 0, result.stdout
+    assert "Nonfinite energy or velocity limit exceeded" in result.stdout
+    assert not (window / "FINISHED").exists()

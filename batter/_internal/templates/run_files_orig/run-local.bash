@@ -18,6 +18,7 @@ log_file="run.log"
 INPCRD="full.inpcrd"
 overwrite=${OVERWRITE:-0}
 only_eq=${ONLY_EQ:-0}
+check_sdr_minimum=0 # __BATTER_SDR_MINIMUM__
 skip_window_eq=${SKIP_WINDOW_EQ:-0}
 retry=${RETRY_COUNT:-${RETRY:-}}
 if [[ -n ${RERUN_EQ_STEPS_AFTER_FAILURE+x} ]]; then
@@ -178,7 +179,7 @@ if [[ $only_eq -eq 1 ]]; then
         BATTER_ALLOW_NUMERIC_RESTART_RECOVERY=1 \
             check_sim_failure "Minimization" "$log_file" mini.rst7
 
-        if ! check_min_energy "mini.out" -1000; then
+        if [[ $check_sdr_minimum == 0 ]] && ! check_min_energy "mini.out" -1000; then
             echo "[WARN] CUDA minimization energy did not pass threshold; CPU Minimization 2 will validate and relax mini.rst7."
         fi
     elif [[ -f "$noshake_mini_input" ]]; then
@@ -196,6 +197,9 @@ if [[ $only_eq -eq 1 ]]; then
         check_sim_failure "Minimization 2" "$log_file" mini2.rst7 mini.rst7 "$retry"
     fi
 
+    if [[ $check_sdr_minimum == 1 && ! -s eqnpt_pre.rst7 ]]; then
+        python amber_controls.py minimum mini2.out mini_eq.in || mark_failed_and_exit "[ERROR] SDR scaffold minimization failed before dynamics."
+    fi
     if ! should_skip_eq_step "Pre equilibration" "eqnpt_pre.rst7"; then
         require_nonempty_file_or_attempt_fail "mini2.rst7" "[ERROR] Missing mini2.rst7; cannot continue to Pre equilibration."
         # Equilibration with protein and lipid restrained
@@ -256,9 +260,9 @@ if [[ $only_eq -eq 1 ]]; then
                 print_and_run "$PMEMD_DPFP_EXEC $PMEMD_GPU_FLAGS -O -i $fep_mini_input -p $PRMTOP_MERGED -c eqnpt_eq.rst7 -o mini.in.out -r mini.in.rst7 -x mini.in.nc -ref eqnpt_eq.rst7 >> \"$log_file\" 2>&1"
             fi
             check_sim_failure "Minimization for FEP" "$log_file" mini.in.rst7
-            if ! check_min_energy "mini.in.out" -1000; then
-                echo "[WARN] CUDA FEP minimization energy did not pass threshold; continuing from mini.in.rst7 without CPU minimization."
-            fi
+        fi
+        if [[ $check_sdr_minimum == 1 && ! -s eq.rst7 ]]; then
+            python amber_controls.py minimum mini.in.out mini.in || mark_failed_and_exit "[ERROR] SDR endpoint minimization failed before lambda seeding."
         fi
 
         seed_eq_ran=0

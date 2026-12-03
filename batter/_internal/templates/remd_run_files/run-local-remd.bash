@@ -331,15 +331,18 @@ if (( remaining_steps > 0 )); then
         exit $rc
     fi
 
-    missing_restart=0
+    invalid_segment=0
     for ((i = 0; i < N_WINDOWS; i++)); do
         win=$(printf "%s%02d" "${COMP}" "$i")
         if [[ ! -s "${PFOLDER}/${win}/${rst_out}" ]]; then
             echo "[ERROR] Missing or empty restart after REMD segment ${seg_idx}: ${win}/${rst_out}" | tee -a "$log_file"
-            missing_restart=1
+            invalid_segment=1
+        elif amber_output_has_numeric_failure "${PFOLDER}/${win}/${out_tag}.out"; then
+            echo "[ERROR] Nonfinite energy or velocity limit exceeded in ${win}/${out_tag}.out" | tee -a "$log_file"
+            invalid_segment=1
         fi
     done
-    if (( missing_restart )); then
+    if (( invalid_segment )); then
         archive_failed_md_segment "$COMP" "$seg_idx" "$N_WINDOWS" "$PFOLDER" "$retry"
         reduce_dt_for_remd_windows "REMD segment ${seg_idx}" "$retry"
         exit 1

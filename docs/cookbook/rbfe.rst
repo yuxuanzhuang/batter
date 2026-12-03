@@ -81,6 +81,19 @@ Mapping artifacts are still generated for network scoring and review, and
 ``rbfe.network_scorer: auto`` switches to receptor-frame pocket-shape scoring by
 default.
 
+In the same-box endpoints (同盒端点), lambda zero has the reference ligand
+in the site and the alternate ligand in bulk solvent. Lambda one exchanges
+their roles. BATTER checks the four ligand copies against ``scmask.json``
+before writing Amber inputs. Historical windows that targeted an intervening
+lipid or ion require new samples.
+
+The named equilibration profiles (平衡模拟方案) also apply their force
+convergence criterion to the initial separated-topology minimization.
+Both Amber thermodynamic integration (TI，热力学积分) regions must reach
+an RMS force component of 0.239006 kcal/mol/Å or lower. The complete
+alchemical inputs require a PMEMD build with the GPU-TI controls used by
+BATTER. AmberTools SANDER can evaluate physical endpoint forces.
+
 Default mapping algorithm
 -------------------------
 
