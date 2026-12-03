@@ -108,7 +108,7 @@ def test_component_results_json_includes_backward_and_convergence_data(
     assert payload["convergence"]["overlap_matrix"] == [[1.0, 0.2], [0.2, 1.0]]
 
 
-def test_mbar_convergence_fallback_repeats_final_estimate(tmp_path: Path) -> None:
+def test_mbar_convergence_fallback_only_reports_measured_endpoint(tmp_path: Path) -> None:
     (tmp_path / "z").mkdir()
     ana = analysis_mod.MBARAnalysis(
         lig_folder=str(tmp_path),
@@ -125,8 +125,8 @@ def test_mbar_convergence_fallback_repeats_final_estimate(tmp_path: Path) -> Non
 
     assert ana.results["fe_timeseries"].shape == (3, 2)
     assert ana.results["fe_timeseries_backward"].shape == (3, 2)
-    assert np.allclose(ana.results["fe_timeseries"][:, 0], 1.25)
-    assert np.allclose(ana.results["fe_timeseries"][:, 1], 0.5)
+    assert np.isnan(ana.results["fe_timeseries"][:-1]).all()
+    assert np.allclose(ana.results["fe_timeseries"][-1], [1.25, 0.5])
     assert list(ana.results["convergence"]["time_convergence"].columns) == [
         "Forward",
         "Forward_Error",
@@ -178,6 +178,7 @@ def _bootstrap_guard_analysis(
     )
     df0 = pd.DataFrame({0.0: np.zeros(n_samples), 1.0: np.ones(n_samples)}, index=index)
     df1 = pd.DataFrame({0.0: np.ones(n_samples), 1.0: np.zeros(n_samples)}, index=index)
+    df1.index = pd.MultiIndex.from_arrays([np.arange(n_samples), np.ones(n_samples)], names=index.names)
     ana._data_list = [df0, df1]
     ana._u_df = pd.concat([df0, df1])
     ana._data_initialized = True
@@ -271,14 +272,14 @@ def test_mbar_analysis_reports_endpoint_uncertainty(
         dt=0.004,
     )
     data_list = []
-    for state in (0.0, 1.0, 2.0):
+    for state in (0.0, 0.5, 1.0):
         index = pd.MultiIndex.from_arrays(
             [np.arange(12, dtype=float), np.full(12, state)],
             names=["time", "lambdas"],
         )
         data_list.append(
             pd.DataFrame(
-                {0.0: np.zeros(12), 1.0: np.ones(12), 2.0: np.full(12, 2.0)},
+                {0.0: np.zeros(12), 0.5: np.ones(12), 1.0: np.full(12, 2.0)},
                 index=index,
             )
         )
@@ -299,22 +300,24 @@ def test_mbar_analysis_reports_endpoint_uncertainty(
     )
 
 
+def _external_records(tag, values, forces=(5, 250, 250, 250, 250, 250)):
+    ids = ("1,4", "2,1,4", "3,2,1,4", "1,4,5", "2,1,4,5", "1,4,5,6")
+    lines = []
+    for i, (iat, center, force) in enumerate(zip(ids, values, forces)):
+        lo, hi = (0, 999) if i == 0 else (0, 180)
+        if i in (2, 4, 5):
+            lo, hi = center - 180, center + 180
+        lines.append(f"&rst iat={iat}, r1={lo}, r2={center}, r3={center}, r4={hi}, "
+                     f"rk2={force}, rk3={force}, &end #{tag}")
+    return "\n".join(lines) + "\n"
+
+
 def test_boresch_analysis_selects_ligand_specific_tag(
     tmp_path: Path, monkeypatch
 ) -> None:
     disang = tmp_path / "disang.rest"
-    disang.write_text(
-        "\n".join(
-            [
-                f"&rst iat=1,2, r2={value:.1f}, &end #Lig_TR_REF"
-                for value in range(1, 7)
-            ]
-            + [
-                f"&rst iat=1,2, r2={value:.1f}, &end #Lig_TR_ALT"
-                for value in range(11, 17)
-            ]
-        )
-    )
+    disang.write_text(_external_records("Lig_TR_REF", range(1, 7)) + _external_records("Lig_TR_ALT", range(11, 17)))
+
     seen: list[tuple[float, float, float, float, float, float]] = []
 
     def _fake_fe_int(r0, a1_0, t1_0, a2_0, t2_0, t3_0, *args):
@@ -422,18 +425,7 @@ def test_analyze_lig_task_adds_septop_boresch_corrections(
     lig_path = tmp_path / "fe"
     x_boresch = lig_path / "x" / "x-1" / "disang.rest"
     x_boresch.parent.mkdir(parents=True)
-    x_boresch.write_text(
-        "\n".join(
-            [
-                f"&rst iat=1,2, r2={value:.1f}, &end #Lig_TR_REF"
-                for value in [2, 20, 21, 22, 23, 24]
-            ]
-            + [
-                f"&rst iat=1,2, r2={value:.1f}, &end #Lig_TR_ALT"
-                for value in [3, 30, 31, 32, 33, 34]
-            ]
-        )
-    )
+    x_boresch.write_text(_external_records("Lig_TR_REF", [2,20,21,22,23,24]) + _external_records("Lig_TR_ALT", [3,30,31,32,33,34]))
 
     class FakeMBARAnalysis:
         def __init__(self, **kwargs):
@@ -472,12 +464,12 @@ def test_analyze_lig_task_adds_septop_boresch_corrections(
     )
 
     results = (lig_path / "Results" / "Results.dat").read_text().splitlines()
-    assert "Boresch_REF\t-2.00\t0.00" in results
-    assert "Boresch_ALT\t3.00\t0.00" in results
-    assert "Total\t11.00\t1.00" in results
+    assert "Boresch_REF\t2.00\t0.00" in results
+    assert "Boresch_ALT\t-3.00\t0.00" in results
+    assert "Total\t9.00\t1.00" in results
 
     payload = json.loads((lig_path / "Results" / "fe_timeseries.json").read_text())
-    assert payload["fe_value"][:2] == [11.0, 11.0]
+    assert payload["fe_value"][:2] == [9.0, 9.0]
 
 
 def test_disang_restraint_tag_count_matches_exact_tag(tmp_path: Path) -> None:
@@ -500,12 +492,7 @@ def test_analyze_lig_task_adds_reduced_abfe_correction(
     lig_path = tmp_path / "fe"
     z_boresch = lig_path / "z" / "z-1" / "disang.rest"
     z_boresch.parent.mkdir(parents=True)
-    z_boresch.write_text(
-        "\n".join(
-            f"&rst iat=1,2, r2={value:.1f}, &end #Lig_TR"
-            for value in [2, 20, 21]
-        )
-    )
+    z_boresch.write_text(_external_records("Lig_TR", [2,20,21]))
 
     class FakeMBARAnalysis:
         def __init__(self, **kwargs):
@@ -998,15 +985,17 @@ def test_remd_mbar_uses_reported_times_instead_of_bar_interval(tmp_path):
 
 
 @pytest.mark.parametrize("count", [3, 5, 6])
-def test_standard_state_release_matches_independent_periodic_quadrature(count):
+def test_standard_state_release_matches_independent_periodic_quadrature(tmp_path, count):
     from scipy.integrate import quad
 
-    temperature, k_r, k_a = 300, 2.0, 0.05
+    temperature, k_r = 300, 2.0
+    angular_forces = [0.05, 0.1, 0.15, 0.2, 0.25][:count - 1]
     kT = 1.987204118e-3 * temperature
     values = [3.0, 75.0, -130.0, 115.0, 60.0, 178.0][:count]
     radial = quad(lambda r: r**2 * np.exp(-k_r * (r - 3.0)**2 / kT), 0, np.inf)[0]
     volume = radial
     for i, target_deg in enumerate(values[1:], 1):
+        k_a = angular_forces[i - 1]
         target = np.radians(target_deg)
         if i in (1, 3):
             volume *= quad(
@@ -1021,13 +1010,14 @@ def test_standard_state_release_matches_independent_periodic_quadrature(count):
                 -np.pi, np.pi, points=[seam],
             )[0]
     expected = kT * np.log(volume / (1660.0 * {3: 1, 5: 4*np.pi, 6: 8*np.pi**2}[count]))
-    if count == 6:
-        actual = analysis_mod.BoreschAnalysis.fe_int(*values, k_r, k_a, temperature)
-    else:
-        actual = analysis_mod.ReducedExternalRestraintAnalysis.fe_int(
-            values, k_r, k_a, temperature
-        )
-    assert actual == pytest.approx(expected, abs=1e-8)
+    disang = tmp_path / "disang.rest"
+    lines = _external_records("Lig_TR", values, [k_r, *angular_forces])
+    disang.write_text(lines.replace("rk2=2.0", "rk2=2.0D+00"))
+    cls = analysis_mod.BoreschAnalysis if count == 6 else analysis_mod.ReducedExternalRestraintAnalysis
+    # The production DISANG wins if a stale configuration has different strengths.
+    analyzer = cls(disang, 10, 10, temperature)
+    analyzer.run_analysis()
+    assert analyzer.results["fe"] == pytest.approx(expected, abs=1e-8)
 
 
 def test_mbar_burn_in_is_relative_to_first_restart_and_stays_exclusive(tmp_path, monkeypatch):
@@ -1239,3 +1229,112 @@ def test_coion_references_validate_retained_window_centers(tmp_path, monkeypatch
     ana = analysis_mod.MBARAnalysis(**{**inputs, "load": True})
     ana.get_mbar_data()
     assert ana.results["coion_reference_evidence"]["unverified"] == [str(root / "y01/md-01.out")]
+
+
+@pytest.mark.parametrize("change", ["missing", "duplicate", "disconnected", "flat_bottom", "short_tail"])
+def test_unsupported_harmonic_release_cannot_produce_a_binding_total(tmp_path, change):
+    disang = tmp_path / "z/z-1/disang.rest"
+    disang.parent.mkdir(parents=True)
+    lines = _external_records("Lig_TR", [3, 90, -15, 80, 1, -175]).splitlines()
+    if change == "missing":
+        lines = []
+    elif change == "duplicate":
+        lines.append(lines[-1])
+    elif change == "disconnected":
+        lines[-1] = lines[-1].replace("1,4,5,6", "8,9,10,11")
+    elif change == "flat_bottom":
+        lines[0] = lines[0].replace("r3=3", "r3=4")
+    else:
+        lines[0] = lines[0].replace("r4=999", "r4=3.1")
+    disang.write_text("\n".join(lines))
+    with pytest.raises(ValueError, match="external restraint|radial restraint|non-harmonic"):
+        analysis_mod.analyze_lig_task(str(tmp_path), "LIG", ["z"], (), 300.0, "tip3p",
+                                      {"z": [0, 1]}, dt=.004)
+    assert not (tmp_path / "Results/Results.dat").exists()
+
+
+def test_unmatched_production_disang_rejects_cycle(tmp_path):
+    for i, r in enumerate([2, 3]):
+        disang = tmp_path / f"z/z0{i}/disang.rest"
+        disang.parent.mkdir(parents=True)
+        disang.write_text(_external_records("Lig_TR", [r, 80, 90]))
+    with pytest.raises(ValueError, match="Production windows disagree"):
+        analysis_mod.analyze_lig_task(str(tmp_path), "LIG", ["z"], (), 300., "tip3p",
+                                      {"z": [0, 1]}, dt=.004)
+
+
+def test_sampled_ion_guards_use_executed_inventory_and_common_forces(tmp_path):
+    wall = "&rst iat=1,2, r1=0, r2=10, r3=999, r4=999, rk2=2, rk3=0, &end #Ion_Guard"
+    def observation(i, content, count):
+        window = tmp_path / f"z0{i}"
+        window.mkdir()
+        mdout = window / "md-00.out"
+        mdout.write_text(f"Restraints will be read from file: disang.rest\nNumber of restraints read = {count}\n")
+        (window / "disang.rest").write_text(content)
+        return str(mdout), analysis_mod._ion_guard_observation(mdout)
+    guarded = observation(0, wall, 1)
+    free = observation(1, "", 0)
+    with pytest.raises(ValueError, match="Inconsistent ion-guard Hamiltonians"):
+        analysis_mod._check_ion_guard_observations([free, guarded])
+    shifted = observation(2, wall.replace("r2=10", "r2=12"), 1)
+    with pytest.raises(ValueError, match="distances, or strengths"):
+        analysis_mod._check_ion_guard_observations([guarded, shifted])
+    with pytest.raises(ValueError, match="Amber read 2 restraints"):
+        observation(3, wall, 2)
+
+
+def test_septop_signs_close_the_two_absolute_cycles():
+    direction = analysis_mod.COMPONENT_DIRECTION_DICT
+    z_ref, z_alt = 19.0, 14.0
+    release_ref, release_alt = -8.0, -6.0
+    bind_ref = direction["z"] * z_ref + direction["Boresch"] * release_ref
+    bind_alt = direction["z"] * z_alt + direction["Boresch"] * release_alt
+    for ref_label, alt_label in (("Boresch_REF", "Boresch_ALT"), ("Reduced_TR_REF", "Reduced_TR_ALT")):
+        x = z_ref - z_alt
+        ddg = direction["x"] * x + direction[ref_label] * release_ref + direction[alt_label] * release_alt
+        assert ddg == bind_alt - bind_ref == 3.0
+
+
+def test_portable_results_require_a_finite_aggregate(tmp_path):
+    from batter.orchestrate.results_io import parse_results_dat, fallback_totals_from_json
+    table = tmp_path / "Results.dat"
+    table.write_text("z 10 0.1\nTotal nan nan\n")
+    (tmp_path / "z_results.json").write_text('{"fe": 10, "fe_error": 0.1}')
+    assert parse_results_dat(table)[:2] == fallback_totals_from_json(tmp_path) == (None, None)
+    exact = {"total_dG": -10.2344, "total_se": 0.123}
+    (tmp_path / "fe_timeseries.json").write_text(json.dumps(exact))
+    table.write_text("Total -10.23 0.12\n")
+    assert parse_results_dat(table)[:2] == (-10.2344, 0.123)
+    table.write_text("Total -13.23 0.12\n")
+    assert parse_results_dat(table)[:2] == (-13.23, 0.12)
+
+
+@pytest.mark.parametrize("fault", ["missing_window", "missing_endpoint", "wrong_sampled_state", "nonfinite_energy"])
+def test_incomplete_alchemical_cycle_never_reaches_mbar(tmp_path, fault):
+    (tmp_path / "z").mkdir()
+    ana = analysis_mod.MBARAnalysis(str(tmp_path), "z", [0, 1], 310., dt=.004)
+    grid = [0.1, 0.9] if fault == "missing_endpoint" else [0., 1.]
+    frames = []
+    for i in range(2):
+        state = 0.0 if fault == "wrong_sampled_state" else grid[i]
+        index = pd.MultiIndex.from_tuples([(0., state)], names=["time", "lambdas"])
+        frames.append(pd.DataFrame([[0., 0.]], index=index, columns=grid))
+    if fault == "missing_window":
+        ana.windows = [0, 2]
+    if fault == "nonfinite_energy":
+        frames[-1].iloc[0, 0] = np.inf
+    ana._data_list = frames
+    ana._data_initialized = True
+    with pytest.raises(ValueError, match="sampled windows|lambda 0 and 1|complete MBAR grid"):
+        ana.run_analysis()
+
+
+def test_sampled_x_mask_mismatch_rejects_retained_segment(tmp_path, monkeypatch):
+    output = _dd_solvent_output(tmp_path / "x/x00", 1, 0)
+    monkeypatch.setattr(analysis_mod, "extract_u_nk", _dd_test_samples)
+    def reject(mdout):
+        assert mdout == output
+        raise ValueError("Incompatible sampled RBFE masks")
+    monkeypatch.setattr(analysis_mod, "validate_sampled_x_masks", reject)
+    with pytest.raises(ValueError, match="Incompatible sampled RBFE"):
+        analysis_mod.MBARAnalysis._extract_all_for_window(0, str(tmp_path/"x"), "x", 298., 0, False)

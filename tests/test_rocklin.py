@@ -116,6 +116,13 @@ def test_actual_pb_inputs_preserve_charge_and_solvation(monkeypatch):
     "legs,expected", [(["z", "y"], 2.5), (["e", "f"], 2.5), (["y", "m"], -1.5)]
 )
 def test_signed_cycle_and_timeseries(tmp_path, monkeypatch, legs, expected):
+    if "z" in legs:
+        disang = tmp_path / "z/z-1/disang.rest"
+        disang.parent.mkdir(parents=True)
+        fixture = Path(__file__).parent / "data/fe_finished/executions/rep1/simulations/G1I/fe/z/z00/disang.rest"
+        disang.write_text(fixture.read_text())
+        monkeypatch.setattr(analysis.BoreschAnalysis, "fe_int", staticmethod(lambda *args: 0.0))
+
     class MBAR:
         def __init__(self, **kwargs):
             self.results = {

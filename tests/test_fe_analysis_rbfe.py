@@ -113,3 +113,26 @@ def test_analyze_handler_treats_rocklin_no_as_false(tmp_path: Path, monkeypatch)
     analyze_handler(Step(name="analyze"), system, {"sim": sim_cfg})
 
     assert called["rocklin_correction"] is False
+
+
+def test_analysis_does_not_export_partial_cycle_as_binding_energy(tmp_path):
+    root = tmp_path / "LIG"
+    (root / "fe/z").mkdir(parents=True)
+    system = SimSystem(name="sys:LIG:test", root=root, meta=SystemMeta.from_mapping({"ligand": "LIG"}))
+    sim = _sim_cfg().model_copy(update={"fe_type": "uno_dd"})
+    old = root / "fe/Results"
+    old.mkdir()
+    (root / "fe/analyze.ok").touch()
+    (old / "Results.dat").write_text("Total -10 1\n")
+    (old / "total_results.json").write_text('{"total_dG":-10,"total_se":1}')
+
+    from pytest import raises
+    with raises(ValueError, match="requires.*z.*y"):
+        analyze_handler(Step(name="analyze"), system, {"sim": sim, "components": ["z"]})
+    assert not (root / "fe/analyze.ok").exists()
+    assert not (old / "Results.dat").exists()
+    from batter.orchestrate.results_io import fallback_totals_from_json
+    assert fallback_totals_from_json(old) == (None, None)
+    archived, = (root / "fe/analysis_history").iterdir()
+    assert (archived / "Results.dat").read_text() == "Total -10 1\n"
+    assert "requires" in (archived / "reason.txt").read_text()

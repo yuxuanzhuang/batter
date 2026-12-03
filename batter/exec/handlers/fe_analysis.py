@@ -12,6 +12,7 @@ from batter._internal.ops.cleanup import cleanup_fe_after_analysis
 from batter.analysis.analysis import analyze_lig_task
 from batter.config.defaults import DEFAULT_N_BOOTSTRAPS
 from batter.config.utils import coerce_yes_no
+from batter.orchestrate.results_io import archive_rejected_total, parse_results_dat
 from batter.orchestrate.state_registry import register_phase_state
 from batter.pipeline.payloads import StepPayload
 from batter.pipeline.step import ExecResult, Step
@@ -75,6 +76,14 @@ def analyze_handler(step: Step, system: SimSystem, params: Dict[str, Any]) -> Ex
         Mapping with the generated ``Results.dat`` and optional timeseries
         artefacts.
     """
+    try:
+        return _analyze_handler(step, system, params)
+    except Exception as exc:
+        archive_rejected_total(system.root / "fe", exc)
+        raise
+
+
+def _analyze_handler(step: Step, system: SimSystem, params: Dict[str, Any]) -> ExecResult:
     lig = system.meta.get("ligand")
     mol = system.meta.get("residue_name")
 
@@ -113,7 +122,10 @@ def analyze_handler(step: Step, system: SimSystem, params: Dict[str, Any]) -> Ex
         sim_dt = float(getattr(sim_cfg, "dt", 0.0))
         sim_ntwx = int(getattr(sim_cfg, "ntwx", 0))
 
-    components = list(payload.get("components", components))
+    requested = list(payload.get("components", components))
+    if sim_cfg is not None and set(requested) != set(components) and not is_rbfe_pair:
+        raise ValueError(f"A final {sim_cfg.fe_type} result requires {components}; requested {requested}.")
+    components = requested
     temperature = float(payload.get("temperature", temperature))
     water_model = str(payload.get("water_model", water_model)).lower()
     rocklin_override = payload.get("rocklin_correction", rocklin_correction)
@@ -167,6 +179,7 @@ def analyze_handler(step: Step, system: SimSystem, params: Dict[str, Any]) -> Ex
                 getattr(sim_cfg, "lipid_mol", ()) or getattr(sim_cfg, "membrane_simulation", False)
             ),
             dec_method=getattr(sim_cfg, "dec_method", None),
+            fe_type=getattr(sim_cfg, "fe_type", None),
             mobile_ions=(getattr(sim_cfg, "cation", "Na+"), getattr(sim_cfg, "anion", "Cl-")),
         )
     except Exception as e:
@@ -176,10 +189,12 @@ def analyze_handler(step: Step, system: SimSystem, params: Dict[str, Any]) -> Ex
     # Collect artifacts
     results_dir = fe_root / "Results"
     arts: Dict[str, Path] = {}
+    res_file = results_dir / "Results.dat"
+    total_fe, total_se, _ = parse_results_dat(res_file)
+    if total_fe is None or total_se is None:
+        raise ValueError(f"Missing finite free-energy total or standard error in {res_file}")
     if results_dir.exists():
-        res_file = results_dir / "Results.dat"
-        if res_file.exists():
-            arts["results_dat"] = res_file
+        arts["results_dat"] = res_file
         ts_json = results_dir / "fe_timeseries.json"
         if ts_json.exists():
             arts["fe_timeseries_json"] = ts_json
@@ -188,17 +203,6 @@ def analyze_handler(step: Step, system: SimSystem, params: Dict[str, Any]) -> Ex
             arts["fe_timeseries_png"] = ts_png
         if is_rbfe_pair and res_file.exists():
             summary_path = results_dir / "rbfe_pair_summary.json"
-            total_fe = None
-            total_se = None
-            for raw in res_file.read_text().splitlines():
-                parts = [p for p in raw.replace("\t", " ").split() if p]
-                if len(parts) >= 3 and parts[0].lower() == "total":
-                    try:
-                        total_fe = float(parts[1])
-                        total_se = float(parts[2])
-                    except ValueError:
-                        pass
-                    break
             summary = {
                 "pair_id": system.meta.get("pair_id", lig),
                 "ligand_ref": system.meta.get("ligand_ref"),

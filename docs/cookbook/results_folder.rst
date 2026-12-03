@@ -330,3 +330,47 @@ analysis outputs and restraint setup.
 It is often useful to visualize the first and last lambda windows explicitly. This
 can help identify cases where an additional symmetry correction may be needed for the
 transformation or restraint interpretation.
+
+Same-box binding cycles (同盒结合热力学循环)
+-------------------------------------------
+
+For unified simultaneous decoupling and recoupling (SDR，同时去耦与再耦),
+the sampled ``z`` leg takes the bound ligand to bulk. With the site copy
+decoupled, the analytical release (解析解除约束) takes its external restraint
+to the 1 M standard state (标准态). Writing this release as
+:math:`R_i=G_{\rm free}^{\circ}-G_{\rm restrained}`, the binding free energy is
+:math:`\Delta G_{\rm bind,i}^{\circ}=-\Delta G_{z,i}-R_i`.
+``Results.dat`` lists signed contributions. The component JSON stores the
+sampled direction. ``fe_timeseries.json`` records the restraint constants,
+centers, temperature and full-precision total. The standard error (标准误)
+covers sampling uncertainty and assumes independent legs.
+
+For separated-topology relative binding (分离拓扑相对结合), ``x`` replaces
+physical REF with ALT at the site. Subtracting the two absolute cycles gives
+:math:`\Delta\Delta G_{\rm ALT-REF}=\Delta G_x+R_{\rm REF}-R_{\rm ALT}`.
+Historical BATTER totals used the opposite signs on these two analytical terms.
+Reanalysis with the production restraint files recovers the corrected total
+when the sampled endpoint masks agree with the intended ligand copies.
+
+The six-coordinate Boresch correction and the three- and five-coordinate
+variants for point and axial ligands use the available production DISANG constants.
+BATTER uses a translational volume of 1660 Å³ per molecule at 1 M. Same-box
+transfer of identical total charge between site and bulk requires no single-ion
+Rocklin charging term. A receptor or ligand conformational restraint defines
+a conditional ensemble (条件系综) unless the cycle accounts for its attachment
+and release. The pose-restrained ``abfe_diff`` protocol uses a different
+restraint and has no such analytical standard-state term.
+
+A single pose gives a pose-specific result when distinct binding modes do not
+interconvert. Independent binding modes (结合模式) combine through
+:math:`-RT\ln\sum_i\exp[-\Delta G_i/(RT)]`. Exactly equivalent unsampled
+modes with multiplicity :math:`n` contribute :math:`-RT\ln n`. Counting
+modes already included in sampling duplicates their statistical weight.
+
+See the published `BAT SDR protocol <https://doi.org/10.1038/s41598-020-80769-1>`_
+and the `Boresch restraint correction <https://doi.org/10.1021/acs.jcim.4c00442>`_.
+
+After a reanalysis rejects incompatible inputs, BATTER retains earlier aggregate
+outputs and the rejection reason in a directory under ``fe/analysis_history/``.
+The current analysis and portable export (可移植导出) then require a successful
+new estimate.

@@ -186,8 +186,8 @@ standard-state denominator ``1660.0``. For two-anchor ligands, the second angle
 and second dihedral are included and the denominator is multiplied by ``4π``.
 
 The sign is still controlled by ``COMPONENT_DIRECTION_DICT``. ABFE release terms
-use ``Reduced_TR: -1``; SEPTOP uses ``Reduced_TR_REF: -1`` and
-``Reduced_TR_ALT: +1`` to match the opposing endpoint restraints.
+use ``Reduced_TR: -1``; SEPTOP uses ``Reduced_TR_REF: +1`` and
+``Reduced_TR_ALT: -1`` to match the opposing endpoint restraints.
 
 Testing checklist
 -----------------

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import math
 import shutil
+import tempfile
 from pathlib import Path
 from typing import Dict, Tuple, List
 
@@ -13,6 +15,25 @@ from batter.config.simulation import SimulationConfig
 from batter.orchestrate.run_support import load_stored_ligand_names
 from batter.runtime.fe_repo import FEResultsRepository, FERecord
 from batter.systems.core import SimSystem
+
+
+def archive_rejected_total(fe_root: Path, error: Exception) -> None:
+    """Move prior aggregate outputs out of all successful lookup paths after a failed reanalysis."""
+    results = fe_root / "Results"
+    files = [fe_root / "analyze.ok"] + [
+        results / name for name in ("Results.dat", "total_results.json", "fe_timeseries.json",
+                                     "fe_timeseries.png", "rbfe_pair_summary.json")
+    ]
+    existing = [path for path in files if path.is_file()]
+    if not existing:
+        return
+    history = fe_root / "analysis_history"
+    history.mkdir(exist_ok=True)
+    archived = Path(tempfile.mkdtemp(prefix="rejected-", dir=history))
+    for path in existing:
+        path.rename(archived / path.name)
+    (archived / "reason.txt").write_text(str(error) + "\n")
+    logger.warning("Prior aggregate outputs from rejected analysis are archived in {}", archived)
 
 
 def parse_results_dat(
@@ -38,11 +59,19 @@ def parse_results_dat(
             se = float(se_str)
         except ValueError:
             continue
+        if not (math.isfinite(fe) and math.isfinite(se) and se >= 0):
+            continue
         if label.lower() == "total":
             total_dG, total_se = fe, se
         else:
             per_comp[f"{label}_fe"] = fe
             per_comp[f"{label}_se"] = se
+    # Recover full precision when this run's two-decimal table agrees.
+    if total_dG is not None and total_se is not None:
+        exact_fe, exact_se = _read_json_total(path.parent / "fe_timeseries.json")
+        if (exact_fe is not None and exact_se is not None
+                and round(exact_fe, 2) == total_dG and round(exact_se, 2) == total_se):
+            total_dG, total_se = exact_fe, exact_se
     return total_dG, total_se, per_comp
 
 
@@ -53,17 +82,22 @@ def fallback_totals_from_json(results_dir: Path) -> Tuple[float | None, float | 
     they contain unsigned leg values and omit other legs and analytical
     restraint corrections, so treating one as a binding free energy is unsafe.
     """
-    for js in (results_dir / "total_results.json",):
-        if not js.exists():
-            continue
-        try:
-            data = json.loads(js.read_text())
-            fe = data.get("total_dG", data.get("fe"))
-            se = data.get("total_se", data.get("fe_error"))
-            if fe is not None and se is not None:
-                return float(fe), float(se)
-        except Exception:
-            continue
+    for filename in ("fe_timeseries.json", "total_results.json"):
+        result = _read_json_total(results_dir / filename)
+        if result[0] is not None:
+            return result
+    return None, None
+
+
+def _read_json_total(path: Path) -> Tuple[float | None, float | None]:
+    try:
+        data = json.loads(path.read_text())
+        fe = float(data["total_dG"] if "total_dG" in data else data["fe"])
+        se = float(data["total_se"] if "total_se" in data else data["fe_error"])
+        if math.isfinite(fe) and math.isfinite(se) and se >= 0:
+            return fe, se
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
     return None, None
 
 
@@ -196,7 +230,7 @@ def save_fe_records(
             except Exception as exc:
                 logger.warning(f"[{lig_name}] Failed to parse Results.dat: {exc}")
 
-        if total_dG is None or total_se is None:
+        if not dat.exists():
             tdg, tse = fallback_totals_from_json(results_dir)
             total_dG = tdg if total_dG is None else total_dG
             total_se = tse if total_se is None else total_se

@@ -34,6 +34,7 @@ import seaborn as sns
 import matplotlib.pyplot as plt
 
 from batter.utils import run_with_log, cpptraj
+from batter.utils.sdr import validate_sampled_x_masks
 from batter.utils.amber_controls import (
     amber_positional_controls, coion_reference_observation, compare_coion_references,
     legacy_seed_has_preparation_restraints,
@@ -65,14 +66,15 @@ COMPONENT_DIRECTION_DICT = {
     "z": -1,
     "d": -1,
     "y": +1,
-    "m": -1,
     "x": +1,
     "Boresch": -1,
-    "Boresch_REF": -1,
-    "Boresch_ALT": +1,
+    # x transforms bound REF into bound ALT. Subtract the two absolute
+    # binding cycles to obtain +release_REF - release_ALT.
+    "Boresch_REF": +1,
+    "Boresch_ALT": -1,
     "Reduced_TR": -1,
-    "Reduced_TR_REF": -1,
-    "Reduced_TR_ALT": +1,
+    "Reduced_TR_REF": +1,
+    "Reduced_TR_ALT": -1,
 }
 
 
@@ -85,30 +87,13 @@ def _trapezoid(y, x):
 
 def _parse_amber_rst_line(line: str) -> dict[str, str]:
     """Parse an Amber &rst line into keyword fields without assuming spacing."""
-    fields: dict[str, str] = {}
-    keys = {"iat", "r1", "r2", "r3", "r4", "rk2", "rk3"}
-    key: str | None = None
-    values: list[str] = []
-
-    for raw in line.replace("&rst", " ").replace("&end", " ").split():
-        token = raw.strip()
-        if not token or token.startswith("#"):
-            break
-        if "=" in token:
-            candidate, first_value = token.split("=", 1)
-            candidate = candidate.strip().strip(",").lower()
-            if candidate in keys:
-                if key is not None:
-                    fields[key] = " ".join(values).strip().strip(",")
-                key = candidate
-                values = [first_value] if first_value else []
-                continue
-        if key is not None:
-            values.append(token)
-
-    if key is not None:
-        fields[key] = " ".join(values).strip().strip(",")
-    return fields
+    # Amber accepts compact comma-separated and space-separated namelist fields.
+    record = line.split("#", 1)[0].split("&end", 1)[0]
+    keys = list(re.finditer(r"\b([a-zA-Z][a-zA-Z0-9_]*)\s*=\s*", record))
+    return {
+        match[1].lower(): record[match.end():keys[i + 1].start() if i + 1 < len(keys) else None].strip(" ,/\n")
+        for i, match in enumerate(keys)
+    }
 
 
 def _parse_amber_rst_float(fields: dict[str, str], key: str, line: str) -> float:
@@ -116,7 +101,7 @@ def _parse_amber_rst_float(fields: dict[str, str], key: str, line: str) -> float
     if value is None:
         raise ValueError(f"Missing {key}= in restraint line: {line.rstrip()}")
     try:
-        return float(value.split(",")[0].strip())
+        return float(value.split(",")[0].strip().lower().replace("d", "e"))
     except ValueError as exc:
         raise ValueError(
             f"Could not parse {key}= value from restraint line: {line.rstrip()}"
@@ -352,6 +337,8 @@ class FEAnalysisBase(ABC):
             "bootstrap_warning",
             "dd_solvent_restraint_evidence",
             "coion_reference_evidence",
+            "x_sampled_masks",
+            "ion_guard_evidence",
         ):
             if key in self.results:
                 payload[key] = self.results[key]
@@ -742,7 +729,7 @@ class MBARAnalysis(FEAnalysisBase):
 
     def _cache_settings(self) -> dict:
         return {
-            "parser_version": 4,
+            "parser_version": 5,
             "analyzer": type(self).__name__,
             "component": self.component,
             "windows": list(self.windows),
@@ -862,19 +849,14 @@ class MBARAnalysis(FEAnalysisBase):
         return self._data_list
 
     def _set_convergence_fallback(self, reason: str, n_points: int = 10) -> None:
-        """Use the final MBAR estimate as a constant series for short runs."""
+        """Retain only the measured full-data endpoint when diagnostics fail."""
         fe = float(self.results["fe"])
         fe_error = float(self.results["fe_error"])
-        fe_kT = fe / self._output_scale
-        fe_error_kT = fe_error / self._output_scale
 
         fractions = np.linspace(0.1, 1.0, n_points)
-        result_series = np.column_stack(
-            [np.full(n_points, fe), np.full(n_points, fe_error)]
-        )
-        kt_series = np.column_stack(
-            [np.full(n_points, fe_kT), np.full(n_points, fe_error_kT)]
-        )
+        result_series = np.full((n_points, 2), np.nan)
+        result_series[-1] = (fe, fe_error)
+        kt_series = result_series / self._output_scale
 
         self.results["fe_timeseries"] = result_series
         self.results["fe_timeseries_backward"] = result_series.copy()
@@ -888,7 +870,7 @@ class MBARAnalysis(FEAnalysisBase):
             index=pd.Index(fractions, name="data_fraction"),
         )
         block_convergence = pd.DataFrame(
-            {"FE": kt_series[:, 0], "FE_Error": kt_series[:, 1]},
+            {"FE": np.full(n_points, np.nan), "FE_Error": np.full(n_points, np.nan)},
             index=pd.Index(np.arange(1, n_points + 1), name="block"),
         )
         for frame in (time_convergence, block_convergence):
@@ -897,7 +879,7 @@ class MBARAnalysis(FEAnalysisBase):
         self.results["convergence"]["time_convergence"] = time_convergence
         self.results["convergence"]["block_convergence"] = block_convergence
         self.results["convergence"]["block_timeseries"] = pd.DataFrame(
-            {"FE": result_series[:, 0], "FE_Error": result_series[:, 1]},
+            {"FE": np.full(n_points, np.nan), "FE_Error": np.full(n_points, np.nan)},
             index=pd.Index(fractions, name="fraction"),
         )
         self.results["convergence"]["diagnostic_warning"] = reason
@@ -925,6 +907,17 @@ class MBARAnalysis(FEAnalysisBase):
                 for df in cached
             ):
                 df_list = cached
+                if self.component in {"z", "x"}:
+                    for i, frame in zip(self.windows, cached):
+                        observations = []
+                        for name, previous in frame.attrs.get("ion_guard_observations", []):
+                            path = Path(self.comp_folder) / f"{self.component}{i:02d}" / Path(name).name
+                            if path.is_file():
+                                previous = _ion_guard_observation(path)
+                                if self.component == "x":
+                                    frame.attrs["x_sampled_masks"][path.name] = validate_sampled_x_masks(path)
+                            observations.append((str(path), previous))
+                        frame.attrs["ion_guard_observations"] = observations
                 if cached and "coion_reference_evidence" in cached[0].attrs:
                     previous = cached[0].attrs["coion_reference_evidence"]
                     observations = []
@@ -963,9 +956,21 @@ class MBARAnalysis(FEAnalysisBase):
             self.results["coion_reference_evidence"] = evidence
             if evidence["unverified"]:
                 logger.warning("Unverified co-ion reference coordinates for {}.", evidence["unverified"])
+        if self.component in {"z", "x"}:
+            observations = [record for frame in df_list for record in frame.attrs.get("ion_guard_observations", ())]
+            self.results["ion_guard_evidence"] = _check_ion_guard_observations(observations)
+        if self.component == "x":
+            self.results["x_sampled_masks"] = {
+                f"x{i:02d}": frame.attrs.get("x_sampled_masks", {}) for i, frame in zip(self.windows, df_list)
+            }
         self._data_list = df_list
         # get reduced df_list by substracting the reference U from the lambda simulation
         self._data_list = [df.subtract(df.iloc[:, i], axis=0) for i, df in enumerate(self._data_list)]
+        # Per-window provenance stays in the cache and results above. Alchemlyb
+        # requires identical attributes to compute forward/backward convergence.
+        for frame in self._data_list:
+            frame.attrs.pop("ion_guard_observations", None)
+            frame.attrs.pop("x_sampled_masks", None)
         self._u_df = pd.concat(self._data_list)
         self.timeseries = [df.index.get_level_values("time").values for df in self._data_list]
         self._data_initialized = True
@@ -973,6 +978,20 @@ class MBARAnalysis(FEAnalysisBase):
     def run_analysis(self) -> None:
         if not self._data_initialized:
             self.get_mbar_data()
+
+        if len(self._data_list) < 2 or list(self.windows) != list(range(len(self._data_list))):
+            raise ValueError(f"{self.component}: a final estimate requires all consecutively numbered sampled windows.")
+        grid = np.asarray(self._data_list[0].columns, dtype=float)
+        if (grid.ndim != 1 or len(grid) != len(self.windows)
+                or not np.all(np.isfinite(grid)) or not np.all(np.diff(grid) > 0)):
+            raise ValueError(f"{self.component}: missing sampled windows or inconsistent MBAR evaluation grid: {grid}")
+        if not isinstance(self, RESTMBARAnalysis) and (grid[0] != 0 or grid[-1] != 1):
+            raise ValueError(f"{self.component}: the sampled alchemical grid must include both lambda 0 and 1.")
+        for i, frame in enumerate(self._data_list):
+            sampled = np.asarray(frame.index.get_level_values(1).unique(), dtype=float)
+            if (len(sampled) != 1 or not np.isclose(sampled[0], grid[i], atol=5.1e-5, rtol=0)
+                    or not np.array_equal(frame.columns, grid) or not np.isfinite(frame.to_numpy()).all()):
+                raise ValueError(f"{self.component}{i:02d}: sampled lambda or evaluated state energies disagree with the complete MBAR grid.")
 
         effective_n_bootstraps = self._effective_n_bootstraps()
         mbar = MBAR(n_bootstraps=effective_n_bootstraps)
@@ -1133,6 +1152,8 @@ class MBARAnalysis(FEAnalysisBase):
         dfs = []
         solvent_observations = []
         coion_observations = []
+        x_mask_checks = {}
+        ion_guard_observations = []
         origin = None
         with SilenceAlchemlybOnly():
             for fn in mdouts:
@@ -1152,6 +1173,11 @@ class MBARAnalysis(FEAnalysisBase):
                     if not dfs:
                         origin, _ = _amber_segment_clock(Path(fn))
                     cutoff = (origin or 0.0) + analysis_start_step * dt
+                    contributes = not analysis_start_step or np.any(MBARAnalysis._time_values(df_part) > cutoff)
+                    if component in {"z", "x"} and contributes:
+                        ion_guard_observations.append((fn, _ion_guard_observation(Path(fn))))
+                    if component == "x" and contributes:
+                        x_mask_checks[Path(fn).name] = validate_sampled_x_masks(Path(fn))
                     if component in {"y", "z"} and (
                         not analysis_start_step or np.any(MBARAnalysis._time_values(df_part) > cutoff)
                     ):
@@ -1203,6 +1229,10 @@ class MBARAnalysis(FEAnalysisBase):
         # ref = df.iloc[:, win_i]
         # df = df.subtract(ref, axis=0)
 
+        if ion_guard_observations:
+            df.attrs["ion_guard_observations"] = ion_guard_observations
+        if component == "x":
+            df.attrs["x_sampled_masks"] = x_mask_checks
         if coion_observations:
             df.attrs["coion_observations"] = coion_observations
         if solvent_evidence:
@@ -1613,10 +1643,9 @@ class BoreschAnalysis(FEAnalysisBase):
         disangfile : str
             The path to the disang file containing the anchor atoms.
         k_r : float
-            The force constant for the translation restraint.
+            Legacy positional argument. DISANG supplies the sampled force constants.
         k_a : float
-            The force constant for the angle and dihedral restraints.
-            They are the same (they don't have to be).
+            Legacy positional argument for the angular force constant.
         temperature : float
             The temperature in Kelvin for the analysis.
         restraint_tag : str, optional
@@ -1627,48 +1656,16 @@ class BoreschAnalysis(FEAnalysisBase):
         self.disangfile = disangfile
         self.k_r = k_r
         self.k_a = k_a
-        assert self.k_r > 0.0, "k_r must be positive"
-        assert self.k_a > 0.0, "k_a must be positive"
         self.temperature = temperature
         self.restraint_tag = restraint_tag
 
     def run_analysis(self):
-        """
-        Run the analytical analysis for Boresch restraint.
-        """
-        logger.debug("Running analytical analysis for Boresch restraint")
-
-        # Read disang file to get anchor atoms
-        with open(self.disangfile, "r") as f_in:
-            lines = [line.rstrip() for line in f_in]
-
-            if self.restraint_tag:
-                tag = f"#{str(self.restraint_tag).lstrip('#')}"
-                tr_lines = [
-                    line for line in lines if (line.split() or [""])[-1] == tag
-                ]
-            else:
-                tr_lines = [
-                    line for line in lines if (line.split() or [""])[-1] == "#Lig_TR"
-                ]
-            if len(tr_lines) < 6:
-                label = (
-                    str(self.restraint_tag).lstrip("#")
-                    if self.restraint_tag
-                    else "Lig_TR"
-                )
-                raise ValueError(
-                    f"Expected at least 6 Boresch restraint lines tagged #{label} "
-                    f"in {self.disangfile}, found {len(tr_lines)}"
-                )
-            values = [
-                _parse_amber_rst_float(_parse_amber_rst_line(line), "r2", line)
-                for line in tr_lines[:6]
-            ]
-            fe_bd = self.fe_int(*values, self.k_r, self.k_a, self.temperature)
-            self.results["fe"] = fe_bd
-            self.results["fe_error"] = 0.0
-            logger.debug(f"Analytical release ligand TR: {fe_bd:.2f} kcal/mol")
+        tag = (self.restraint_tag or "Lig_TR").lstrip("#")
+        values, forces, _ = _external_restraint_spec(Path(self.disangfile), tag, self.temperature)
+        if len(values) != 6:
+            raise ValueError(f"Expected six Boresch terms tagged #{tag} in {self.disangfile}")
+        self.results["fe"] = self.fe_int(*values, forces[0], forces[1:], self.temperature)
+        self.results["fe_error"] = 0.0
 
     def plot_convergence(self, ax=None, **kwargs):
         """
@@ -1697,34 +1694,14 @@ class ReducedExternalRestraintAnalysis(FEAnalysisBase):
         self.disangfile = disangfile
         self.k_r = k_r
         self.k_a = k_a
-        assert self.k_r > 0.0, "k_r must be positive"
-        assert self.k_a > 0.0, "k_a must be positive"
         self.temperature = temperature
         self.restraint_tag = restraint_tag
 
     def run_analysis(self):
-        tag = f"#{str(self.restraint_tag).lstrip('#')}"
-        with open(self.disangfile, "r") as f_in:
-            tr_lines = [
-                line.rstrip()
-                for line in f_in
-                if (line.split() or [""])[-1] == tag
-            ]
-        if len(tr_lines) not in {3, 5}:
-            raise ValueError(
-                f"Expected 3 or 5 reduced external restraint lines tagged {tag} "
-                f"in {self.disangfile}, found {len(tr_lines)}"
-            )
-
-        values = [_parse_amber_rst_float(_parse_amber_rst_line(line), "r2", line) for line in tr_lines]
-        fe_reduced = self.fe_int(values, self.k_r, self.k_a, self.temperature)
-        self.results["fe"] = fe_reduced
+        tag = self.restraint_tag.lstrip("#")
+        values, forces, _ = _external_restraint_spec(Path(self.disangfile), tag, self.temperature)
+        self.results["fe"] = self.fe_int(values, forces[0], forces[1:], self.temperature)
         self.results["fe_error"] = 0.0
-        logger.debug(
-            "Analytical release reduced ligand TR ({} terms): {:.2f} kcal/mol",
-            len(values),
-            fe_reduced,
-        )
 
     def plot_convergence(self, ax=None, **kwargs):
         pass
@@ -1736,10 +1713,128 @@ class ReducedExternalRestraintAnalysis(FEAnalysisBase):
         return _external_restraint_release(values, k_r, k_a, temperature)
 
 
+def _ion_guard_observation(mdout: Path):
+    """Compare the sampled NMR inventory with the retained per-window DISANG."""
+    header = []
+    with mdout.open(errors="replace") as stream:
+        for n, line in enumerate(stream):
+            if n >= 4096 or "4.  RESULTS" in line or line.startswith("MBAR Energy analysis"):
+                break
+            header.append(line)
+    header = "".join(header)
+    match = re.search(r"Restraints will be read from file:\s*(\S+)", header, re.I)
+    recorded = Path(match[1]) if match else Path("disang.rest")
+    disang = mdout.parent / recorded
+    if not disang.is_file() and recorded.parent.name in {mdout.parent.name, f"{mdout.parent.parent.name}-1"}:
+        # Group input paths can be relative to the component directory. Resolve
+        # the same window basename when a historical run has been moved.
+        disang = mdout.parent.parent / recorded.parent.name / recorded.name
+    observed_count = re.search(r"Number of restraints read\s*=\s*(\d+)", header, re.I)
+    reported_walls = "ion guard lower-wall restraints" in header.lower()
+    if not disang.is_file():
+        return {"enabled": True, "terms": None} if reported_walls else None
+    contents = disang.read_text()
+    external_lines = [line for line in contents.splitlines() if re.search(r"#Lig_TR(?:_REF|_ALT)?\s*$", line)]
+    controls = re.sub(r"[!#].*", "", header)
+    modes = re.findall(r"\bnmropt\s*=\s*(\d+)", controls, re.I)
+    if external_lines and modes and int(modes[-1]) == 0:
+        raise ValueError(f"{mdout}: external restraint in {disang} was disabled by nmropt=0.")
+    default = mdout.parent / "disang.rest"
+    if match and disang.resolve() != default.resolve() and default.is_file():
+        local_lines = [line for line in default.read_text().splitlines() if re.search(r"#Lig_TR(?:_REF|_ALT)?\s*$", line)]
+        # The final release is calculated from the regular production DISANG.
+        # An explicit redirection must use the same external restraint.
+        if [(_parse_amber_rst_line(l), l.split()[-1]) for l in external_lines] != [
+            (_parse_amber_rst_line(l), l.split()[-1]) for l in local_lines
+        ]:
+            raise ValueError(f"{mdout}: sampled external restraints in {disang} differ from {default}.")
+    count = len(re.findall(r"(?im)^\s*&rst\b", contents))
+    if observed_count and int(observed_count[1]) != count:
+        raise ValueError(f"{mdout}: Amber read {observed_count[1]} restraints, but {disang} contains {count}.")
+    terms = []
+    for line in contents.splitlines():
+        if line.split()[-1:] != ["#Ion_Guard"]:
+            continue
+        fields = _parse_amber_rst_line(line)
+        atoms = tuple(sorted(int(n) for n in fields["iat"].split(",") if n.strip()))
+        values = tuple(_parse_amber_rst_float(fields, k, line) for k in ("r1", "r2", "r3", "r4", "rk2", "rk3"))
+        terms.append((atoms, values))
+    if reported_walls and not terms:
+        raise ValueError(f"{mdout}: sampled ion-guard walls are missing from {disang}.")
+    return {"enabled": bool(terms), "terms": sorted(terms)}
+
+
+def _check_ion_guard_observations(observations):
+    first = {}
+    reference_terms = None
+    for path, obs in observations:
+        if obs is None:
+            first.setdefault("unverified", path)
+            continue
+        mode = "guarded" if obs["enabled"] else "free"
+        first.setdefault(mode, path)
+        if {"guarded", "free"}.issubset(first):
+            raise ValueError(f"Inconsistent ion-guard Hamiltonians in sampled windows: {first}.")
+        if obs["terms"] is not None:
+            if reference_terms is not None and obs["terms"] != reference_terms:
+                raise ValueError(f"Sampled ion-guard wall atoms, distances, or strengths disagree in {path}.")
+            reference_terms = obs["terms"]
+    return first
+
+
+def _external_restraint_spec(path: Path, tag: str, temperature: float):
+    """Read the generated Amber external restraint at the decoupled endpoint."""
+    if not math.isfinite(temperature) or temperature <= 0:
+        raise ValueError("External restraint temperature must be positive.")
+    lines = [line for line in path.read_text().splitlines() if line.split()[-1:] == [f"#{tag}"]]
+    if len(lines) not in {3, 5, 6}:
+        raise ValueError(f"Expected exactly 3, 5, or 6 external restraint terms tagged #{tag} in {path}; found {len(lines)}.")
+    forces, values, atoms = [], [], []
+    for line, order in zip(lines, (2, 3, 4, 3, 4, 4)):
+        fields = _parse_amber_rst_line(line)
+        if any(float(fields.get(key, "0")) != 0.0 for key in ("ifvari", "ialtd", "ir6")):
+            raise ValueError(f"Unsupported external restraint potential for #{tag} in {path}: {line}")
+        ids = tuple(int(i) for i in fields.get("iat", "").split(",") if i.strip())
+        r1, target, r3, r4, k, k3 = [
+            _parse_amber_rst_float(fields, key, line) for key in ("r1", "r2", "r3", "r4", "rk2", "rk3")
+        ]
+        if (len(ids) != order or len(set(ids)) != order or min(ids) <= 0
+                or not all(math.isfinite(x) for x in (r1, target, r3, r4, k, k3))
+                or k <= 0 or k != k3 or target != r3):
+            raise ValueError(f"Invalid or non-harmonic #{tag} endpoint restraint in {path}: {line}")
+        if order == 2:
+            # BATTER's harmonic radial potential has an outer linear tail at 999 Å.
+            tail = (r4 - target) * math.sqrt(k / (1.987204118e-3 * temperature))
+            if not (r1 <= 0 < target < r4 and tail >= 10):
+                raise ValueError(f"Unsupported radial restraint in {path}: {line}")
+        elif order == 3 and not (0 < target < 180 and r1 <= 0 and r4 >= 180):
+            raise ValueError(f"Invalid polar angle restraint in {path}: {line}")
+        elif order == 4 and (r1 > target - 180 + 0.0002 or r4 < target + 180 - 0.0002):
+            raise ValueError(f"Unsupported wrapped torsional restraint in {path}: {line}")
+        atoms.append(ids)
+        values.append(target)
+        forces.append(k)
+    # Generated Boresch/point/axial frames share a connected set of anchors.
+    # Distances, bends and dihedrals may each have their full atom order reversed.
+    for p, l in (atoms[0], atoms[0][::-1]):
+        p2 = next((i for i in atoms[1] if i not in (p, l)), None)
+        p3 = next((i for i in atoms[2] if i not in (p, l, p2)), None)
+        l2 = next((i for i in atoms[3] if i not in (p, l)), None) if len(atoms) >= 5 else None
+        l3 = next((i for i in atoms[5] if i not in (p, l, l2)), None) if len(atoms) == 6 else None
+        expected = [(p,l), (p2,p,l), (p3,p2,p,l), (p,l,l2), (p2,p,l,l2), (p,l,l2,l3)]
+        if (len(set().union(*atoms)) == {3: 4, 5: 5, 6: 6}[len(atoms)]
+                and all(ids == term or ids[::-1] == term for ids, term in zip(atoms, expected))):
+            break
+    else:
+        raise ValueError(f"Disconnected external restraint frame for #{tag} in {path}")
+    return values, forces, atoms
+
+
 def _external_restraint_release(values, k_r, k_a, temperature):
     """Integrate the restrained translational and orientational volume in Å³."""
     kT = 1.987204118e-3 * temperature  # kcal/mol
-    if not all(math.isfinite(v) and v > 0 for v in (k_r, k_a, kT)):
+    angular_forces = np.broadcast_to(k_a, (len(values) - 1,))
+    if not all(math.isfinite(v) and v > 0 for v in (k_r, kT, *angular_forces)):
         raise ValueError("External restraint force constants and temperature must be positive.")
 
     # Integral from zero to infinity of r² exp[-a (r-r0)²].
@@ -1754,13 +1849,15 @@ def _external_restraint_release(values, k_r, k_a, temperature):
     # The periodic harmonic displacement spans [-π, π] for any target torsion.
     # Integrating against the wrapped absolute angle would introduce a spurious
     # negative interval where the angle jumps by 2π.
-    b = k_a / kT
-    torsion = math.sqrt(math.pi / b) * math.erf(math.pi * math.sqrt(b))
     theta = np.linspace(0, np.pi, 62833)
-    volume = radial * torsion ** (len(values) // 2)
-    for angle in values[1:4:2]:
-        boltzmann = np.exp(-b * (theta - np.radians(angle)) ** 2)
-        volume *= _trapezoid(np.sin(theta) * boltzmann, theta)
+    volume = radial
+    for i, (angle, force) in enumerate(zip(values[1:], angular_forces), 1):
+        b = force / kT
+        if i in (1, 3):
+            boltzmann = np.exp(-b * (theta - np.radians(angle)) ** 2)
+            volume *= _trapezoid(np.sin(theta) * boltzmann, theta)
+        else:
+            volume *= math.sqrt(math.pi / b) * math.erf(math.pi * math.sqrt(b))
 
     # Point, two-anchor, and full Boresch frames span 0, 2, and 3 rotations.
     free_orientation = {3: 1.0, 5: 4.0 * np.pi, 6: 8.0 * np.pi**2}
@@ -1850,6 +1947,7 @@ def analyze_lig_task(
     membrane: bool = False,
     dec_method: str | None = None,
     mobile_ions: tuple[str, str] = ("Na+", "Cl-"),
+    fe_type: str | None = None,
 ):
     """
     Analyze one lig under lig_path for the requested components.
@@ -1861,87 +1959,53 @@ def analyze_lig_task(
     solvent_legs = {}
     rocklin_legs = {}
 
+    fe_timeseries = {}
+    fe_timeseries_backward = {}
+    restraint_provenance = {}
     try:
+        if not components or len(set(components)) != len(components):
+            raise ValueError(f"Expected distinct nonempty free-energy components, got {components}.")
+        unsupported = set(components) - COMPONENT_DIRECTION_DICT.keys()
+        if unsupported:
+            raise ValueError(f"No reported thermodynamic direction for components {sorted(unsupported)}.")
         fe_values: List[float] = []
         fe_stds: List[float] = []
-        fe_timeseries: Dict[str, np.ndarray] = {}
-        fe_timeseries_backward: Dict[str, np.ndarray] = {}
 
-        def _add_boresch_contribution(
-            label: str,
-            disangfile: str | Path,
-            restraint_tag: str | None = None,
-        ) -> None:
-            k_r, k_a = rest[2], rest[3]
+        def _add_external_restraint_contribution(*, boresch_label, reduced_label, disangfile,
+                                                 restraint_tag="Lig_TR", required=False):
+            seed = Path(disangfile)
+            comp = seed.parent.parent.name
+            windows = component_windows_dict[comp]
+            production = [seed.parent.parent / f"{comp}{i:02d}" / "disang.rest" for i in windows]
+            # Normal runs link production windows to the common file. Some archives retain
+            # independent copies. Every available production specification must agree.
+            files = list(dict.fromkeys(p.resolve() for p in production if p.is_file()))
+            if not files and seed.is_file():
+                files = [seed.resolve()]
+            if not required and not any(_disang_has_restraint_tag(f, restraint_tag) for f in files):
+                return
+            if not files:
+                raise FileNotFoundError(f"Missing external restraint file for {comp}: {seed}")
+            specs = [_external_restraint_spec(f, restraint_tag, temperature) for f in files]
+            values, forces, atoms = specs[0]
+            if any(spec != specs[0] for spec in specs[1:]):
+                raise ValueError(f"Production windows disagree on the external restraint #{restraint_tag} for {comp}.")
+            label = boresch_label if len(values) == 6 else reduced_label
+            if len(values) == 6:
+                release = BoreschAnalysis.fe_int(*values, forces[0], forces[1:], temperature)
+            else:
+                release = ReducedExternalRestraintAnalysis.fe_int(values, forces[0], forces[1:], temperature)
             direction = COMPONENT_DIRECTION_DICT[label]
-            bor = BoreschAnalysis(
-                disangfile=disangfile,
-                k_r=k_r,
-                k_a=k_a,
-                temperature=temperature,
-                restraint_tag=restraint_tag,
-            )
-            bor.run_analysis()
-            fe_values.append(direction * bor.results["fe"])
-            fe_stds.append(bor.results["fe_error"])
-            fe_timeseries[label] = np.asarray([bor.results["fe"], 0.0])
-            fe_timeseries_backward[label] = np.asarray([bor.results["fe"], 0.0])
-            results_entries.append(
-                f"{label}\t{direction * bor.results['fe']:.2f}\t{bor.results['fe_error']:.2f}"
-            )
-
-        def _add_reduced_tr_contribution(
-            label: str,
-            disangfile: str | Path,
-            restraint_tag: str = "Lig_TR",
-        ) -> None:
-            k_r, k_a = rest[2], rest[3]
-            direction = COMPONENT_DIRECTION_DICT[label]
-            reduced = ReducedExternalRestraintAnalysis(
-                disangfile=disangfile,
-                k_r=k_r,
-                k_a=k_a,
-                temperature=temperature,
-                restraint_tag=restraint_tag,
-            )
-            reduced.run_analysis()
-            fe_values.append(direction * reduced.results["fe"])
-            fe_stds.append(reduced.results["fe_error"])
-            fe_timeseries[label] = np.asarray([reduced.results["fe"], 0.0])
-            fe_timeseries_backward[label] = np.asarray([reduced.results["fe"], 0.0])
-            results_entries.append(
-                f"{label}\t{direction * reduced.results['fe']:.2f}\t{reduced.results['fe_error']:.2f}"
-            )
-
-        def _add_external_restraint_contribution(
-            *,
-            boresch_label: str,
-            reduced_label: str,
-            disangfile: str | Path,
-            restraint_tag: str = "Lig_TR",
-        ) -> None:
-            count = _disang_restraint_tag_count(disangfile, restraint_tag)
-            if count >= 6:
-                _add_boresch_contribution(
-                    boresch_label,
-                    disangfile,
-                    restraint_tag=None if restraint_tag == "Lig_TR" else restraint_tag,
-                )
-            elif count in {3, 5}:
-                _add_reduced_tr_contribution(
-                    reduced_label,
-                    disangfile,
-                    restraint_tag=restraint_tag,
-                )
-            elif count:
-                logger.warning(
-                    "Skipping analytical restraint correction for {} tag #{}: "
-                    "expected 3, 5, or 6 restraints in {}, found {}.",
-                    lig,
-                    str(restraint_tag).lstrip("#"),
-                    disangfile,
-                    count,
-                )
+            fe_values.append(direction * release)
+            fe_stds.append(0.0)
+            fe_timeseries[label] = np.array([release, 0.0])
+            fe_timeseries_backward[label] = fe_timeseries[label]
+            results_entries.append(f"{label}\t{direction * release:.2f}\t0.00")
+            restraint_provenance[label] = {
+                "component": comp, "tag": restraint_tag, "atoms": atoms, "centers": values,
+                "amber_force_constants": forces, "standard_volume_A3": 1660.0,
+                "release_kcal_mol": release, "signed_kcal_mol": direction * release,
+            }
 
         if rocklin_correction:
             from .rocklin import component_charging_correction
@@ -1981,6 +2045,7 @@ def analyze_lig_task(
                 reduced_label="Reduced_TR",
                 disangfile=boresch_file,
                 restraint_tag="Lig_TR",
+                required="z" in components,
             )
 
         septop_boresch_file = Path(lig_path) / "x" / "x-1" / "disang.rest"
@@ -1990,16 +2055,21 @@ def analyze_lig_task(
                 reduced_label="Reduced_TR_REF",
                 disangfile=septop_boresch_file,
                 restraint_tag="Lig_TR_REF",
+                required=fe_type == "relative_septop",
             )
             _add_external_restraint_contribution(
                 boresch_label="Boresch_ALT",
                 reduced_label="Reduced_TR_ALT",
                 disangfile=septop_boresch_file,
                 restraint_tag="Lig_TR_ALT",
+                required=fe_type == "relative_septop",
             )
 
+            pair_terms = [term for term in restraint_provenance.values() if term["component"] == "x"]
+            if len(pair_terms) == 1:
+                raise ValueError("A separated-topology cycle requires both REF and ALT external restraint blocks.")
+
         for comp in components:
-            comp_path = f"{lig_path}/{comp}"
             windows = component_windows_dict[comp]
 
             # skip 'n' if no conformational restraints are applied
@@ -2086,6 +2156,8 @@ def analyze_lig_task(
             float(np.sqrt(np.sum(np.array(fe_stds) ** 2))) if fe_stds else float("nan")
         )
 
+        if not math.isfinite(fe_value) or not math.isfinite(fe_std) or any(e < 0 for e in fe_stds):
+            raise ValueError("Missing or nonfinite component estimate or uncertainty; cannot report a cycle total.")
         fe_ts_val = np.zeros(LEN_FE_TIMESERIES, dtype=float)
         fe_ts_err2 = np.zeros(LEN_FE_TIMESERIES, dtype=float)
         for comp, ts in fe_timeseries.items():
@@ -2097,6 +2169,8 @@ def analyze_lig_task(
                 n = min(LEN_FE_TIMESERIES, ts.shape[0])
                 fe_ts_val[:n] += ts[:n, 0] * direction
                 fe_ts_err2[:n] += ts[:n, 1] ** 2
+                fe_ts_val[n:] = np.nan
+                fe_ts_err2[n:] = np.nan
         fe_ts_err = np.sqrt(fe_ts_err2)
 
         fe_ts_backward_val = np.zeros(LEN_FE_TIMESERIES, dtype=float)
@@ -2109,6 +2183,8 @@ def analyze_lig_task(
                 n = min(LEN_FE_TIMESERIES, ts.shape[0])
                 fe_ts_backward_val[:n] += ts[:n, 0] * direction
                 fe_ts_backward_err2[:n] += ts[:n, 1] ** 2
+                fe_ts_backward_val[n:] = np.nan
+                fe_ts_backward_err2[n:] = np.nan
         fe_ts_backward_err = np.sqrt(fe_ts_backward_err2)
 
         if rocklin_legs:
@@ -2120,14 +2196,11 @@ def analyze_lig_task(
 
     except Exception as e:
         logger.error(f"Error during FE analysis for {lig}: {e}")
+        from batter.orchestrate.results_io import archive_rejected_total
+        archive_rejected_total(Path(lig_path), e)
         if raise_on_error:
             raise
-        fe_value = float("nan")
-        fe_std = float("nan")
-        fe_ts_val = np.zeros(LEN_FE_TIMESERIES) * np.nan
-        fe_ts_err = np.zeros(LEN_FE_TIMESERIES) * np.nan
-        fe_ts_backward_val = np.zeros(LEN_FE_TIMESERIES) * np.nan
-        fe_ts_backward_err = np.zeros(LEN_FE_TIMESERIES) * np.nan
+        return
 
     results_entries.append(f"Total\t{fe_value:.2f}\t{fe_std:.2f}")
     with open(f"{lig_path}/Results/Results.dat", "w") as f:
@@ -2139,6 +2212,7 @@ def analyze_lig_task(
 
     component_timeseries = {
         comp: {
+            "direction_to_total": COMPONENT_DIRECTION_DICT[comp],
             "fe_timeseries": _timeseries_json_value(ts),
             "fe_timeseries_backward": _timeseries_json_value(
                 fe_timeseries_backward.get(comp, ts)
@@ -2147,17 +2221,28 @@ def analyze_lig_task(
         for comp, ts in fe_timeseries.items()
     }
 
+    observable = "configured_cycle_total"
+    if components == ["x"]:
+        observable = "relative_binding_ALT_minus_REF"
+    elif "d" in components:
+        observable = "pose_restrained_transfer"
+    elif "z" in components:
+        observable = "standard_binding_for_sampled_ensemble"
     with open(f"{lig_path}/Results/fe_timeseries.json", "w") as f:
         json.dump(
-            {
+            _json_safe({
+                "total_dG": fe_value, "total_se": fe_std, "temperature_K": temperature,
+                "observable": observable, "energy_unit": "kcal/mol",
+                "fe_type": fe_type, "dec_method": dec_method,
                 "fe_value": fe_ts_val.tolist(),
                 "fe_std": fe_ts_err.tolist(),
                 "backward_fe_value": fe_ts_backward_val.tolist(),
                 "backward_fe_std": fe_ts_backward_err.tolist(),
                 "components": component_timeseries,
+                "external_restraints": restraint_provenance,
                 **({"rocklin": rocklin_legs} if rocklin_legs else {}),
                 **({"dd_solvent_restraint_evidence": solvent_legs} if solvent_legs else {}),
-            },
+            }),
             f,
             indent=2,
         )

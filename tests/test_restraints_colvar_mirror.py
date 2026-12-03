@@ -1422,8 +1422,8 @@ def test_ion_guard_uses_rbfe_scmask_site_atom(tmp_path: Path) -> None:
             {
                 "scmk1_cc_solvent_indices": [10],
                 "scmk1_cc_site_indices": [11],
-                "scmk2_cc_solvent_indices": [20],
-                "scmk2_cc_site_indices": [21],
+                "scmk2_cc_solvent_indices": [13],
+                "scmk2_cc_site_indices": [14],
             }
         )
     )
@@ -1437,6 +1437,8 @@ def test_ion_guard_uses_rbfe_scmask_site_atom(tmp_path: Path) -> None:
                 "HETATM   10  C1  REF A  10      10.000   0.000   0.000  1.00  0.00           C\n",
                 "HETATM   11  C1  REF A  11      11.000   0.000   0.000  1.00  0.00           C\n",
                 "HETATM   12  NA  NA  A  12      12.000   0.000   0.000  1.00  0.00          NA\n",
+                "HETATM   13  NA  NA  A  13      13.000   0.000   0.000  1.00  0.00          NA\n",
+                "HETATM   14  NA  NA  A  14      14.000   0.000   0.000  1.00  0.00          NA\n",
                 "END\n",
             ]
         )
