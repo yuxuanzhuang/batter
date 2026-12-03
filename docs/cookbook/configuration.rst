@@ -368,8 +368,8 @@ ABFE bulk-ligand restraint
 
 For ABFE ``z`` windows, the translated bulk-solvent ligand is not appended to the
 ``ATOM 1 2`` positional-restraint mask in ``mdin-template``. BATTER instead adds a
-``#Bulk_Lig`` flat-bottom block to ``disang.rest`` between AMBER atom 2 in the
-binding-site ligand and the literal first atom of the bulk ligand copy. The block
+``#Bulk_Lig`` flat-bottom block to ``disang.rest`` between the second dummy
+atom (AMBER atom 2) and the literal first atom of the bulk ligand copy. The block
 uses ``iat=-1,-1``, group entries ``igr1=2,0`` and ``igr2=<bulk first atom>,0``,
 zero-width inner bounds (``r2=r3=0.0``), and 10 kcal/mol/Å² force constants. It
 does not use ``fxyz`` or ``outxyz``.

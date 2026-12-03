@@ -1,0 +1,51 @@
+# ADRB2–G1I three-window pilot (三窗口试跑). Run beside receptor.pdb and G1I.sdf.
+# Native preparation and licensed Amber requirements are in the SDR handoff.
+version: 1
+protocol: abfe
+backend: local
+create:
+  system_name: adrb2_native
+  protein_input: receptor.pdb
+  receptor_prep: {chains: [A], gaps: split, protonation: preserve}
+  protein_align: name CA and resid 50 to 200
+  ligand_paths: {G1I: G1I.sdf}
+  ligand_ff: openff-2.2.1
+  retain_lig_prot: true
+  param_charge: am1bcc
+  param_outdir: params-cache
+  receptor_ff: protein.ff14SB
+  membrane_build:
+    orientation: ppm
+    area_per_lipid_scale: 1.25
+    lipids: {POPC: 1}
+  lipid_ff: lipid21
+  anchor_atoms: ["name CA and resid 113", "name CA and resid 82", "name CA and resid 316"]
+  water_model: TIP3P
+  solv_shell: 15
+run:
+  output_folder: pilot-runs
+  run_id: g1i-stage
+  dry_run: true
+  on_failure: raise
+  remd: "no"
+fe_sim:
+  equilibration_profile: az_mdrun_amber_membrane
+  eq_steps: 10000
+  temperature: 298.15
+  hmr: "yes"
+  dt: 0.002
+  cut: 9.0
+  barostat: 2
+  buffer_x: 10
+  buffer_y: 10
+  buffer_z: 15
+  production_rec_com_force: 0.0
+  ion_guard: "no"
+  rocklin_correction: "no"
+  enable_mcwat: "no"
+  mcwat_fe: "no"
+  lambdas: [0.0, 0.5, 1.0]
+  n_steps: {z: 10000}
+  ntpr: 100
+  ntwr: 1000
+  ntwx: 1000
