@@ -29,7 +29,11 @@ def write_equil_run_files(ctx: BuildContext, stage: str) -> None:
     ligand_name = ctx.ligand
     work = Path(ctx.working_dir)
     hmr = str(ctx.sim.hmr).lower() == "yes"
-    run_alchemical_handoff = int(str(ctx.sim.dec_method).lower() != "dd")
+    profile = getattr(sim, "equilibration_profile", "batter")
+    run_alchemical_handoff = int(
+        str(sim.dec_method).lower() != "dd"
+        and not (profile != "batter" and getattr(sim, "fe_type", "") == "md")
+    )
     source_root = Path(__file__).resolve().parents[3]
 
     logger.debug(f"[Equil] Creating run scripts in {work}")
@@ -54,6 +58,7 @@ def write_equil_run_files(ctx: BuildContext, stage: str) -> None:
                 .replace("POSE", ligand_name)
                 .replace("SYSTEMNAME", sim.system_name)
                 .replace("__BATTER_SOURCE_ROOT__", str(source_root))
+                .replace('equil_profile="batter" # __BATTER_EQ_PROFILE__', f'equil_profile="{profile}"')
                 .replace(
                     "default_run_alchemical_handoff=1 # __BATTER_RUN_ALCHEMICAL_HANDOFF__",
                     f"default_run_alchemical_handoff={run_alchemical_handoff}",

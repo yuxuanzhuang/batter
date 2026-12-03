@@ -2295,8 +2295,15 @@ def write_sim_files(ctx: BuildContext, *, infe: bool) -> None:
 
 
 
-    # mini.in
-    _sub_write_fe_mini(amber_dir / "mini.in", work / "mini.in", {"_lig_name_": mol})
+    first_residue_is_dummy = None
+    if getattr(sim, "equilibration_profile", "batter") != "batter":
+        from batter._internal.ops.equil_profile import write_profile
+        first_residue_is_dummy = write_profile(ctx)
+    else:
+        if (work / "equilibration-profile.started").exists():
+            raise ValueError("Cannot replace an executed az_mdrun equilibration with the BATTER profile.")
+        (work / "equilibration-profile.json").unlink(missing_ok=True)
+        _sub_write_fe_mini(amber_dir / "mini.in", work / "mini.in", {"_lig_name_": mol})
 
     # eqnvt.in
     _sub_write(
@@ -2367,6 +2374,12 @@ def write_sim_files(ctx: BuildContext, *, infe: bool) -> None:
     # mdin-template for runtime chunking (total_steps is the total target)
     mdin_src = amber_dir / "mdin-equil"
     base_text = mdin_src.read_text()
+    if first_residue_is_dummy is False:
+        # An imported Amber system may start with protein instead of a dummy.
+        # Release the default frame hold while preserving explicit selections.
+        base_text, removed = re.subn(r"(?m)^\s*restraintmask\s*=\s*['\"]:1['\"],\s*$", "", base_text)
+        if removed:
+            base_text = re.sub(r"(?m)^(\s*ntr\s*=\s*)1\b", r"\g<1>0", base_text)
     total_steps = int(getattr(sim, "eq_steps", 0) or 0)
     if total_steps <= 0:
         total_steps = 0

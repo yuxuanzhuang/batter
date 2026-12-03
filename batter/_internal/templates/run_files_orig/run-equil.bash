@@ -52,6 +52,10 @@ print_and_run() {
 
 # ---- load helpers FIRST ----
 source check_run.bash
+equil_profile="batter" # __BATTER_EQ_PROFILE__
+if [[ $equil_profile != batter || -e equilibration-profile.started || -e equilibration-profile.json ]]; then
+    python -m batter._internal.ops.equil_profile identity "$equil_profile"
+fi
 
 if [[ -f FINISHED ]]; then
     echo "Simulation is complete."
@@ -191,7 +195,9 @@ if ! apply_retry_dt_reduction "$tmpl" "$retry_count" 0.001 "production startup";
     exit 1
 fi
 
-reset_minimization_after_failed_pre_equil
+if [[ $equil_profile == batter ]]; then
+    reset_minimization_after_failed_pre_equil
+fi
 
 dt_ps=$(parse_required_dt_ps "$tmpl") || { echo "[ERROR] Failed to parse dt from $tmpl"; exit 1; }
 target_dt_ps=$(parse_required_target_dt_ps "$tmpl") || { echo "[ERROR] Failed to parse target_dt from $tmpl"; exit 1; }
@@ -251,7 +257,10 @@ if ! should_skip_eq_step "NVT preparation" "eqnvt.rst7"; then
         mark_failed_and_exit "Ligand ring penetration still detected after mini2.rst7 repair; exiting."
     fi
 
-    if [[ -f RING_PENETRATION_REPAIRED ]]; then
+    if [[ $equil_profile != batter ]]; then
+        # The four physical stages below perform the NVT warm-up on every run.
+        cp mini2.rst7 eqnvt.rst7
+    elif [[ -f RING_PENETRATION_REPAIRED ]]; then
         echo "Ligand ring penetration repaired before NVT; running NVT equilibration."
 
         print_and_run "$PMEMD_DPFP_EXEC -O -i eqnvt.in -p $PRMTOP_MERGED -c mini2.rst7 -o eqnvt.out -r eqnvt.rst7 -x eqnvt.nc -ref $INPCRD >> \"$log_file\" 2>&1"
@@ -271,6 +280,30 @@ if ! should_skip_eq_step "NVT preparation" "eqnvt.rst7"; then
     fi
 fi
 
+if [[ $equil_profile != batter ]]; then
+    previous="mini2.rst7"
+    for i in 1 2 3 4; do
+        tag="profile-${i}"
+        if ! should_skip_eq_step "Staged equilibration ${i}" "${tag}.rst7" ||
+                ! python -m batter._internal.ops.equil_profile verify "$i"; then
+            if compgen -G 'md-[0-9]*.out' >/dev/null ||
+                    { [[ $run_alchemical_handoff -eq 1 ]] && [[ -s eqnpt_disappear.rst7 || -s eqnpt_appear.rst7 ]]; }; then
+                mark_failed_and_exit "[ERROR] An earlier equilibration stage needs regeneration after downstream sampling began. Use a fresh execution."
+            fi
+            require_nonempty_file_or_attempt_fail "$previous" "[ERROR] Missing staged restart $previous."
+            if grep -Eq "^[[:space:]]*plumed=1," "${tag}.in"; then
+                python -m batter._internal.ops.equil_profile heads "$i"
+                rm -f "${tag}-head-bias.dat"
+            fi
+            print_and_run "$PMEMD_EXEC -O -i ${tag}.in -p $PRMTOP_MERGED -c $previous -ref mini2.rst7 -o ${tag}.out -r ${tag}.rst7 -x ${tag}.nc >> \"$log_file\" 2>&1"
+            check_sim_failure "Staged equilibration ${i}" "$log_file" "${tag}.rst7" "$previous"
+            python -m batter._internal.ops.equil_profile complete "$i" || mark_failed_and_exit "[ERROR] Incomplete staged equilibration ${i}; inspect Amber and lipid head bias outputs."
+        fi
+        previous="${tag}.rst7"
+    done
+    cp profile-4.rst7 eqnpt04.rst7
+    cp profile-4.rst7 eqnpt_eq.rst7
+else
 if ! should_skip_eq_step "Pre equilibration" "eqnpt_pre.rst7"; then
     require_nonempty_file_or_attempt_fail "eqnvt.rst7" "[ERROR] Missing eqnvt.rst7; cannot continue to Pre equilibration."
     # Equilibration with protein and ligand restrained (CPU for stability)
@@ -304,6 +337,8 @@ if ! should_skip_eq_step "Long equilibration" "eqnpt_eq.rst7"; then
     require_nonempty_file_or_attempt_fail "eqnpt04.rst7" "[ERROR] Missing eqnpt04.rst7; cannot continue to Long equilibration."
     print_and_run "$PMEMD_EXEC -O -i eqnpt_eq.in -p $PRMTOP_MERGED -c eqnpt04.rst7 -o eqnpt_eq.out -r eqnpt_eq.rst7 -x eqnpt_eq.nc -ref eqnpt04.rst7 >> \"$log_file\" 2>&1"
     check_sim_failure "Long equilibration" "$log_file" eqnpt_eq.rst7
+fi
+
 fi
 
 if [[ $run_alchemical_handoff -eq 1 ]]; then

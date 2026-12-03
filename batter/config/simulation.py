@@ -324,6 +324,7 @@ class SimulationConfig(BaseModel):
             "hmr": coerce_yes_no(_fe_attr("hmr", lambda: "yes")),
             "release_eq": fe_release_eq,
             "eq_steps": eq_steps_value,
+            "equilibration_profile": _fe_attr("equilibration_profile", "batter"),
             "ntpr": int(_fe_attr("ntpr", lambda: DEFAULT_NTPR)),
             "ntwr": int(_fe_attr("ntwr", lambda: 10_000)),
             "ntwe": int(_fe_attr("ntwe", lambda: 0)),
@@ -576,6 +577,7 @@ class SimulationConfig(BaseModel):
         description="Enable MC water exchange moves during FE production inputs.",
     )
     temperature: float = Field(298.15, description="Temperature (K)")
+    equilibration_profile: Literal["batter", "az_mdrun", "az_mdrun_amber_membrane"] = "batter"
     eq_steps: int = Field(
         1_000_000, description="Total equilibration steps (entire run)."
     )
@@ -928,6 +930,16 @@ class SimulationConfig(BaseModel):
 
         # membrane simulation if lipids defined
         self.membrane_simulation = len(self.lipid_mol) > 0
+        if not self.membrane_simulation and self.equilibration_profile == "az_mdrun_amber_membrane":
+            raise ValueError("The az_mdrun_amber_membrane equilibration profile requires a membrane. "
+                             "Use equilibration_profile: az_mdrun for a soluble system.")
+        if self.membrane_simulation and self.equilibration_profile == "az_mdrun":
+            raise ValueError(
+                "The az_mdrun membrane equilibration requires lipid-head z restraint energies "
+                "in Monte Carlo volume acceptance. Amber's PLUMED interface has no validated "
+                "volume-trial coupling. Use equilibration_profile: az_mdrun_amber_membrane to release "
+                "the head restraint after NVT, or use the batter profile."
+            )
         self.validate_rocklin_environment()
         if not self.membrane_simulation:
             self._check_water_compatibility()

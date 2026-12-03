@@ -1283,3 +1283,100 @@ def test_run_equil_explicit_rerun_flag_preserves_terminal_failed_marker(
     assert "mini2.out" in calls
     assert (tmp_path / "mini2.rst7").exists()
     assert (tmp_path / "FAILED").exists()
+
+
+def test_opt_in_staged_equilibration_from_yaml_through_runner(tmp_path):
+    import json
+    import sys
+    from types import SimpleNamespace
+
+    import numpy as np
+    from batter.config import load_run_config
+    from batter._internal.ops import amber, runfiles, sim_files
+    from batter._internal.parmed_compat import import_parmed
+
+    env, _ = _setup_run_equil_only_eq(tmp_path)
+    (tmp_path / "lig.sdf").write_text("input\n")
+    run = tmp_path / "run.yaml"
+    run.write_text(
+        "protocol: md\nrun: {output_folder: work}\n"
+        "create: {system_name: example, ligand_paths: {LIG: lig.sdf}}\n"
+        "fe_sim: {equilibration_profile: az_mdrun, eq_steps: 0, dt: 0.004}\n"
+    )
+    sim = load_run_config(run).resolved_sim_config()
+    parm = import_parmed().Structure()
+    residues = [("ALA", "N", 7), ("ALA", "CA", 6), ("ALA", "C", 6),
+                ("LIG", "C1", 6), ("LIG", "H1", 1), ("WAT", "O", 8), ("Na+", "Na+", 11)]
+    for i, (resname, name, z) in enumerate(residues):
+        mass = float(z * 2)
+        atom = sim_files.pmd.Atom(name=name, type=name, atomic_number=z, mass=mass)
+        atom_type = sim_files.pmd.AtomType(name, i + 1, mass, z)
+        atom_type.set_lj_params(.1, 1.5)
+        atom.atom_type = atom_type
+        parm.add_atom(atom, resname, 1 + ["ALA", "LIG", "WAT", "Na+"].index(resname))
+    # Connect the real molecular groups so ParmEd retains their atom ordering.
+    for a, b in ((0, 1), (1, 2), (3, 4)):
+        bond_type = sim_files.pmd.BondType(100., 1.)
+        parm.bond_types.append(bond_type)
+        parm.bonds.append(sim_files.pmd.Bond(parm.atoms[a], parm.atoms[b], type=bond_type))
+    parm.coordinates = np.arange(len(parm.atoms) * 3).reshape(-1, 3) / 3.
+    parm.box = [60., 60., 60., 90., 90., 90.]
+    parm.save(str(tmp_path / "full_merged.prmtop"), overwrite=True)
+    parm.save(str(tmp_path / "full.inpcrd"), overwrite=True)
+    ctx = SimpleNamespace(working_dir=tmp_path, build_dir=tmp_path, ligand="LIG", residue_name="LIG",
+                          sim=sim, amber_dir=tmp_path / "templates", param_dir_dict={},
+                          extra={}, system_root=tmp_path, comp="q", win=-1)
+    amber.write_amber_templates(ctx.amber_dir, sim, membrane=False, production=False)
+    (tmp_path / "disang.rest").write_text("# protein ligand restraint anchors here L1 L2 L3\n")
+    sim_files.write_sim_files(ctx, infe=False)
+    runfiles.write_equil_run_files(ctx, "equil")
+    plan = json.loads((tmp_path / "equilibration-profile.json").read_text())
+    assert plan["atoms"]["solute_heavy"] == [1, 2, 3, 4]
+    assert plan["atoms"]["ca"] == [2] and plan["atoms"]["ligand_heavy"] == [4]
+    assert [s["steps"] for s in plan["stages"]] == [0, 50000, 100000, 250000, 250000]
+    assert [s["amber_weight"] for s in plan["stages"]] == [5., 5., 2.5, 1., .25]
+    assert "ATOM 2 2" in (tmp_path / "profile-4.in").read_text()
+    downstream = (tmp_path / "mdin-template").read_text()
+    assert "profile-" not in downstream
+    assert "ntr = 0," in downstream and "restraintmask" not in downstream
+    assert "default_run_alchemical_handoff=0" in (tmp_path / "run-local.bash").read_text()
+    # The runner is exercised with real velocity/box/time restart records.
+    (tmp_path / "check_penetration.py").write_text("pass\n")
+    elapsed = 0
+    for stage in plan["stages"][1:]:
+        elapsed += stage["duration_ps"]
+        record = sim_files.pmd.amber.Rst7(natom=len(parm.atoms))
+        record.time = elapsed
+        record.coordinates = parm.coordinates
+        record.vels = np.ones_like(parm.coordinates)
+        record.box = parm.box
+        record.write(str(tmp_path / f"expected-{stage['stage']}.rst"))
+    engine = tmp_path / "pmemd-stub.sh"
+    script = engine.read_text()
+    script = script.replace('exit "$fail_status"', '''
+if [[ "$out" == profile-*.out ]]; then
+    tag=${out#profile-}
+    cp "expected-${tag%.out}.rst" "$rst"
+elif [[ "$out" == mini*.out ]]; then
+    cp full.inpcrd "$rst"
+fi
+exit "$fail_status"
+''')
+    engine.write_text(script)
+    env["PATH"] = f"{Path(sys.executable).parent}:{env['PATH']}"
+    command = ["bash", "run-local.bash"]
+    result = subprocess.run(command, cwd=tmp_path, env=env, capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _read_calls(tmp_path) == ["mini.out", "mini2.out", *(f"profile-{i}.out" for i in range(1,5))]
+    assert (tmp_path / "eqnpt_appear.rst7").read_bytes() == (tmp_path / "profile-4.rst7").read_bytes()
+    result = subprocess.run(command, cwd=tmp_path, env=env, capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert len(_read_calls(tmp_path)) == 6
+    # A truncated but otherwise readable endpoint must rerun.
+    (tmp_path / "profile-4.rst7").write_bytes((tmp_path / "profile-2.rst7").read_bytes())
+    result = subprocess.run(command, cwd=tmp_path, env=env, capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _read_calls(tmp_path)[6:] == ["profile-4.out"]
+    (tmp_path / "profile-3.in").write_text("changed")
+    result = subprocess.run(command, cwd=tmp_path, env=env, capture_output=True, text=True)
+    assert result.returncode and "sealed profile" in result.stderr
