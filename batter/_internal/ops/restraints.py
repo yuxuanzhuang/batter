@@ -1091,6 +1091,8 @@ def _write_group_colvar_block(
     strengths: Sequence[float],
 ) -> bool:
     """Write a DISTANCE/COM_DISTANCE &colvar block for one anchor atom."""
+    if not any(strengths):
+        return False
     if not group_atoms:
         logger.warning(
             "[restraints] Skipping collective-variable restraint for anchor {}: "
@@ -1755,6 +1757,13 @@ def write_equil_restraints(ctx: BuildContext) -> None:
 
 # ───────────────────────────── FE component restraint writers (integrated) ─────────────────────────────
 
+def _binding_receptor_com_force(ctx, preparation_force):
+    if (ctx.extra or {}).get("phase_name") == "pre_prepare_fe":
+        return preparation_force
+    resolved = getattr(ctx.sim, "production_rec_com_force", None)
+    return preparation_force if resolved is None else resolved
+
+
 def _write_component_restraints(ctx: BuildContext, *, skip_lig_tr: bool = False, lig_only: bool = False) -> None:
     """
     Core FE writer: produces cv.in and disang.rest in ctx.window_dir.
@@ -1845,6 +1854,7 @@ def _write_component_restraints(ctx: BuildContext, *, skip_lig_tr: bool = False,
     # weights (single stage in FE)
     rest = ctx.sim.rest  # [rdhf, rdsf, ldf, laf, ldhf, rcom, lcom]
     rdhf, rdsf, ldf, laf, ldhf, rcom, lcom = rest
+    rcom = _binding_receptor_com_force(ctx, rcom)
 
     # cv.in
     cv_in = windows_dir / "cv.in"
@@ -4150,6 +4160,7 @@ def _build_restraints_x(builder, ctx: BuildContext) -> None:
     lig_res    = anchors.lig_res
     rest = ctx.sim.rest  # [rdhf, rdsf, ldf, laf, ldhf, rcom, lcom]
     rdhf, rdsf, ldf, laf, ldhf, rcom, lcom = rest
+    rcom = _binding_receptor_com_force(ctx, rcom)
 
     protein_group = select_protein_com_atoms(
         mda.Universe(str(vac_pdb)), system_root=getattr(ctx, "system_root", None),

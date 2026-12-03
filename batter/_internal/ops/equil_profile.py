@@ -6,7 +6,6 @@ import csv
 import hashlib
 import json
 import math
-import re
 import sys
 
 import numpy as np
@@ -14,6 +13,7 @@ from importlib.resources import files as package_files
 from pathlib import Path
 
 from batter._internal.parmed_compat import import_parmed
+from batter.utils.amber_controls import final_amber_minima
 from batter.utils.slurm_templates import atomic_write_text
 
 PLAN = "equilibration-profile.json"
@@ -309,33 +309,13 @@ def check_identity(work, profile):
         atomic_write_text(marker, digest + "\n")
 
 
-def final_minimum(mdout):
-    """Read the last Amber minimization summary, excluding intermediate printouts."""
-    _, marker, final = mdout.rpartition("FINAL RESULTS")
-    if not marker:
-        raise ValueError("Missing final Amber minimization summary.")
-    match = re.search(
-        r"^\s*NSTEP\s+ENERGY\s+RMS\s+GMAX\s+NAME\s+NUMBER\s*\n"
-        r"\s*(\d+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\d+)\s*$",
-        final, re.MULTILINE,
-    )
-    if match is None:
-        raise ValueError("Missing final Amber minimization summary.")
-    steps, potential, rms, gmax, name, index = match.groups()
-    energy, rms, gmax = (float(v.replace("D", "E")) for v in (potential, rms, gmax))
-    if not all(math.isfinite(v) for v in (energy, rms, gmax)) or min(rms, gmax) < 0:
-        raise ValueError("Invalid final energy or gradient in Amber minimization.")
-    return dict(steps=int(steps), energy_kcal_mol=energy, rms_kcal_mol_angstrom=rms,
-                gmax_kcal_mol_angstrom=gmax, gmax_atom=name, gmax_atom_number=int(index))
-
-
 def minimum_result(work, stem, *, verify):
     plan = json.loads((work / PLAN).read_text())
     if plan["version"] == 1:
         return
     path = work / f"{stem}.rst7"
     mdout = work / f"{stem}.out"
-    result = final_minimum(mdout.read_text())
+    result = final_amber_minima(mdout.read_text())[0]
     limit = plan["minimization_rms_kcal_mol_angstrom"]
     # Amber prints the RMS in E format with four digits after the decimal point.
     if result["rms_kcal_mol_angstrom"] > limit + 0.5 * 10 ** (math.floor(math.log10(limit)) - 4):

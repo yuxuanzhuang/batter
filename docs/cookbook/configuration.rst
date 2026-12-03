@@ -247,6 +247,18 @@ clearance (see :func:`batter.systemprep.helpers.get_sdr_dist`).  For membrane sy
 the builder enforces a minimum effective ``buffer_z`` of ~25 Å to keep the ligand in
 bulk solvent above the membrane even if the YAML specifies a smaller buffer.
 
+Binding production receptor restraints (结合生产阶段受体约束)
+-----------------------------------------------------------
+
+By default, new binding calculations leave the receptor center of mass
+(COM，质心) free in production. The preparation receptor COM spring retains
+its 10 kcal/mol/Å² default. Set ``fe_sim.production_rec_com_force`` explicitly
+to use a receptor COM wall in production. An explicitly supplied
+``fe_sim.rec_com_force`` sets both strengths unless the production value is
+also specified. Previously resolved runs retain their recorded strength.
+The ligand–receptor binding restraints (配体–受体结合约束) have independent
+force constants.
+
 FE ion guard
 ------------
 

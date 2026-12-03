@@ -73,6 +73,7 @@ from batter.orchestrate.run_support import (
     pin_dd_solvent_mode,
     stored_dd_solvent_mode,
     stored_ion_guard,
+    stored_receptor_com_force,
     ligand_names_path as _ligand_names_path,
     load_stored_ligand_names as _load_stored_ligand_names,
     payload_path as _payload_path,
@@ -1444,6 +1445,16 @@ def _run_from_yaml_impl(
                     raise ValueError(f"Existing SDR ion guard is {prior_guard!r} in {run_dir}. "
                                      f"Use a fresh run ID for {guard!r}.")
                 mode_changed = True
+        uses_binding_com = bool({"e", "v", "z", "o", "x"}.intersection(getattr(sim_cfg, "components", ()) or ()))
+        if uses_binding_com:
+            prior_com = stored_receptor_com_force(run_dir)
+            com_explicit = {"production_rec_com_force", "rec_com_force"} & rc.fe_sim.model_fields_set
+            binding_com = sim_cfg.production_rec_com_force if com_explicit or prior_com is None else prior_com
+            if prior_com is not None and binding_com != prior_com:
+                if requested_run_id != "auto":
+                    raise ValueError(f"Existing binding receptor COM spring is {prior_com:g} in {run_dir}. "
+                                     "Use a fresh run ID to change the receptor ensemble.")
+                mode_changed = True
         prep = resolve_preparation(rc, sim_cfg, yaml_dir, run_dir, raw_payload)
         different_prep = not compatible_preparation(run_dir, prep.identity)
         if different_prep and requested_run_id != "auto":
@@ -1460,6 +1471,8 @@ def _run_from_yaml_impl(
         ):
             if not compatible_preparation(run_dir, prep.identity, reserve=True):
                 raise ValueError(f"A concurrent run reserved different preparation inputs in {run_dir}.")
+            if uses_binding_com:
+                sim_cfg = sim_cfg.model_copy(update={"production_rec_com_force": binding_com})
             if uses_ion_guard:
                 sim_cfg = sim_cfg.model_copy(update={"ion_guard": guard})
                 logger.info("Resolved SDR ion guard in {}: {}", run_id, guard)

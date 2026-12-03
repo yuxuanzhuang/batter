@@ -106,6 +106,11 @@ class SimulationConfig(BaseModel):
                 return fe[name]
             return default() if callable(default) else default
 
+        explicit_fields = fe.keys() if isinstance(fe, Mapping) else getattr(fe, "model_fields_set", ())
+        production_com = _fe_attr("production_rec_com_force", None)
+        if production_com is None:
+            production_com = _fe_attr("rec_com_force", 0.0) if "rec_com_force" in explicit_fields else 0.0
+
         resolved_fe_type = fe_type
         if resolved_fe_type is None and protocol:
             resolved_fe_type = PROTOCOL_TO_FE_TYPE.get(
@@ -296,6 +301,7 @@ class SimulationConfig(BaseModel):
             "lig_angle_force": float(_fe_attr("lig_angle_force", lambda: 250.0)),
             "lig_dihcf_force": float(_fe_attr("lig_dihcf_force", lambda: 0.0)),
             "rec_com_force": float(_fe_attr("rec_com_force", lambda: 10.0)),
+            "production_rec_com_force": float(production_com),
             "lig_com_force": float(_fe_attr("lig_com_force", lambda: 10.0)),
             "ion_guard": coerce_yes_no(_fe_attr("ion_guard", lambda: "no")),
             "abfe_diff_pose_restraint_type": _fe_attr(
@@ -498,7 +504,9 @@ class SimulationConfig(BaseModel):
     lig_dihcf_force: float = Field(
         0.0, description="Ligand dihedral spring (kcal/mol/rad^2)"
     )
-    rec_com_force: float = Field(0.0, description="Protein COM spring")
+    rec_com_force: float = Field(0.0, ge=0, description="Preparation receptor COM spring")
+    # Older serialized runs used rec_com_force throughout the calculation.
+    production_rec_com_force: float | None = Field(None, ge=0, description="Binding production receptor COM spring")
     lig_com_force: float = Field(0.0, description="Ligand COM spring")
     ion_guard: Literal["yes", "no"] = Field(
         "no",

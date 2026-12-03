@@ -136,17 +136,17 @@ def test_sphingomyelin_trans_sphingosine_keeps_its_force_field_geometry():
 
 
 def test_final_minimum_requires_complete_finite_summary():
-    from batter._internal.ops.equil_profile import final_minimum
+    from batter.utils.amber_controls import final_amber_minima
 
     header = "NSTEP ENERGY RMS GMAX NAME NUMBER\n"
     data = header + "500 -1.8E5 1.23E0 2.0E1 H2 9\n"
     with pytest.raises(ValueError, match="Missing final"):
-        final_minimum(data)
+        final_amber_minima(data)
     with pytest.raises(ValueError, match="Missing final"):
-        final_minimum("FINAL RESULTS\n" + data + "FINAL RESULTS\n")
+        final_amber_minima("FINAL RESULTS\n" + data + "FINAL RESULTS\n")
     with pytest.raises(ValueError, match="Invalid final"):
-        final_minimum("FINAL RESULTS\n" + data.replace("1.23E0", "NaN"))
-    assert final_minimum("FINAL RESULTS\n" + data)["gmax_atom_number"] == 9
+        final_amber_minima("FINAL RESULTS\n" + data.replace("1.23E0", "NaN"))
+    assert final_amber_minima("FINAL RESULTS\n" + data)[0]["gmax_atom_number"] == 9
 
 
 def test_named_minimum_rejects_high_gradient_despite_negative_energy(tmp_path):
@@ -160,3 +160,20 @@ def test_named_minimum_rejects_high_gradient_despite_negative_energy(tmp_path):
     with pytest.raises(ValueError, match="Final RMS gradient"):
         minimum_result(tmp_path, "mini2", verify=False)
     assert not (tmp_path / "mini2.complete.json").exists()
+
+
+def test_receptor_com_preparation_production_and_legacy():
+    from io import StringIO
+    from batter._internal.ops.restraints import _binding_receptor_com_force, _write_group_colvar_block
+
+    ctx = SimpleNamespace(sim=SimpleNamespace(production_rec_com_force=0), extra={})
+    output = StringIO()
+    k = _binding_receptor_com_force(ctx, 10)
+    assert not _write_group_colvar_block(output, anchor_atom="1", group_atoms=["20"],
+                                         anchors=[0, 0, 3, 999], strengths=[k, k])
+    assert output.getvalue() == ""
+    ctx.extra["phase_name"] = "pre_prepare_fe"
+    assert _binding_receptor_com_force(ctx, 10) == 10
+    ctx.extra.clear()
+    ctx.sim.production_rec_com_force = None
+    assert _binding_receptor_com_force(ctx, 10) == 10

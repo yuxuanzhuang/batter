@@ -452,7 +452,7 @@ def test_args_negative_force():
     with pytest.raises(ValidationError):
         FESimArgs(lig_angle_force=0.0)
     with pytest.raises(ValidationError):
-        FESimArgs(rec_com_force=0.0)
+        FESimArgs(rec_com_force=-1.0)
     with pytest.raises(ValidationError):
         FESimArgs(lig_com_force=0.0)
 
@@ -1148,3 +1148,14 @@ def test_md_rejects_fe_only_fields(tmp_path: Path) -> None:
     }
     with pytest.raises(ValidationError):
         RunConfig.model_validate(payload)
+
+@pytest.mark.parametrize("settings,expected", [
+    ({}, (10.0, 0.0)),
+    ({"rec_com_force": 4.0}, (4.0, 4.0)),
+    ({"rec_com_force": 4.0, "production_rec_com_force": 0.0}, (4.0, 0.0)),
+    ({"production_rec_com_force": 2.0}, (10.0, 2.0)),
+])
+def test_binding_receptor_com_resolves_independently(tmp_path, settings, expected):
+    args = FESimArgs(lambdas=[0.0, 0.5, 1.0], n_steps={"z": 10000}, **settings)
+    cfg = SimulationConfig.from_sections(_minimal_create(tmp_path), args, protocol="abfe")
+    assert (cfg.rec_com_force, cfg.production_rec_com_force) == expected

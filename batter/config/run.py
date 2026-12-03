@@ -542,7 +542,12 @@ class FESimArgs(BaseModel):
     )
     rec_com_force: float = Field(
         10.0,
-        description="Protein COM restraint spring constant (kcal/mol/Å^2).",
+        ge=0,
+        description="Receptor COM spring in preparation (kcal/mol/Å²). An explicit value also sets the production default.",
+    )
+    production_rec_com_force: float | None = Field(
+        None, ge=0,
+        description="Binding production receptor COM spring (kcal/mol/Å²). New runs default to a free receptor.",
     )
     lig_com_force: float = Field(
         10.0,
@@ -767,7 +772,6 @@ class FESimArgs(BaseModel):
     @field_validator(
         "lig_distance_force",
         "lig_angle_force",
-        "rec_com_force",
         "lig_com_force",
     )
     @classmethod

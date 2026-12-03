@@ -384,7 +384,7 @@ if [[ $run_alchemical_handoff -eq 1 ]]; then
     if ! should_skip_eq_step "Equilibration appear" "eqnpt_appear.rst7"; then
         require_nonempty_file_or_attempt_fail "eqnpt_disappear.rst7" "[ERROR] Missing eqnpt_disappear.rst7; cannot continue to Equilibration appear."
         print_and_run "$PMEMD_EXEC -O -i eqnpt_appear.in -p $PRMTOP_MERGED -c eqnpt_disappear.rst7 -o eqnpt_appear.out -r eqnpt_appear.rst7 -x eqnpt_appear.nc -ref eqnpt_eq.rst7 >> \"$log_file\" 2>&1"
-        check_sim_failure "Equilibration appear" "$log_file" eqnpt_appear.rst7 0 "eqnpt_appear.rst7" "eqnpt_appear.nc"
+        check_sim_failure "Equilibration appear" "$log_file" eqnpt_appear.rst7 0 "$retry_count" "eqnpt_appear.nc"
     fi
 else
     # Traditional double decoupling keeps the bound ligand fully interacting

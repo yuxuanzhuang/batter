@@ -79,6 +79,19 @@ def dd_solvent_payload(payload: dict, mode: str) -> dict:
     return {**payload, "config": {**config, "fe_sim": fe_sim}}
 
 
+def stored_receptor_com_force(run_dir: Path) -> float | None:
+    path = run_dir / "artifacts" / "config" / "sim.resolved.yaml"
+    if not path.exists():
+        return None
+    data = yaml.safe_load(path.read_text())
+    if not isinstance(data, dict):
+        raise ValueError(f"Unreadable resolved simulation configuration in {path}")
+    strength = data.get("production_rec_com_force")
+    if strength is None:
+        strength = data.get("rec_com_force")
+    return None if strength is None else float(strength)
+
+
 def stored_ion_guard(run_dir: Path) -> str | None:
     """Recover the resolved ensemble when reusing a run across the default change."""
     path = run_dir / "artifacts" / "config" / "sim.resolved.yaml"
