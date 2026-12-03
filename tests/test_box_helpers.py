@@ -1937,6 +1937,8 @@ def test_restore_protein_resids_collapses_synthetic_and_mapped_caps(
     residues = universe.select_atoms(box._PROTEIN_WITH_TERMINAL_CAPS).residues
     assert list(residues.resnames) == ["ACE", "ALA", "SER", "NHE", "ARG", "NME"]
     assert list(residues.resids) == [10, 10, 32, 32, 421, 421]
+    assert list(residues.segids) == ["A", "A", "B", "B", "C", "C"]
+    assert [r.atoms.chainIDs[0] for r in residues] == list(residues.segids)
 
 
 def test_protein_with_terminal_caps_selection_includes_nhe(tmp_path: Path) -> None:
@@ -2080,3 +2082,70 @@ def test_rbfe_counterion_replaces_whole_distinct_bulk_waters_periodically(
     np.testing.assert_allclose([r.atoms[0].xx for r in waters], [39.9, 15.0])
     with pytest.raises(ValueError, match="Insufficient bulk waters"):
         box._replace_bulk_water_with_counterions(system, 2, ["Na+", "Cl-"], output)
+
+
+def test_rbfe_bulk_ligand_clears_overlapping_water_across_periodic_face() -> None:
+    water = pmd.Structure()
+    coordinates = []
+    for index, (residue, name, z, x) in enumerate(
+        [
+            ("WAT", "O", 8, 39.9),
+            ("WAT", "H1", 1, 39.5),
+            ("WAT", "O", 8, 10.0),
+            ("Na+", "Na+", 11, 15.0),
+        ]
+    ):
+        water.add_atom(
+            pmd.Atom(name=name, atomic_number=z), residue, [1, 1, 2, 3][index]
+        )
+        coordinates.append([x, 0.0, 0.0])
+    water.coordinates = np.asarray(coordinates)
+    ligand = pmd.Structure()
+    ligand.add_atom(pmd.Atom(name="C", atomic_number=6), "ALT", 1)
+    ligand.coordinates = [[0.1, 0.0, 0.0]]
+    assert (
+        box._clear_water_for_bulk_copy(
+            water, ligand, [40.0, 40.0, 40.0, 90.0, 90.0, 90.0]
+        )
+        == 1
+    )
+    assert [a.name for a in water.atoms] == ["O", "Na+"]
+    np.testing.assert_allclose(water.coordinates[:, 0], [10.0, 15.0])
+
+
+def test_sdr_assembly_preserves_used_amber_lj_pairs_after_solvent_strip(tmp_path):
+    def topology(residues):
+        structure = pmd.Structure()
+        for i, (residue, name, size) in enumerate(residues):
+            atom = pmd.Atom(name=name, type=name, atomic_number=6, mass=12.0)
+            atom.atom_type = pmd.AtomType(name, int(size), 12.0, 6)
+            atom.atom_type.set_lj_params(0.2, size)
+            structure.add_atom(atom, residue, i + 1)
+        structure.coordinates = np.arange(len(residues) * 3).reshape(-1, 3)
+        return pmd.amber.AmberParm.from_structure(structure)
+
+    original = topology([("ALA", "A", 1.0), ("REF", "B", 2.0),
+                         ("REF", "B", 2.0), ("LIP", "C", 3.0), ("WAT", "O", 4.0)])
+    original.strip(":WAT")
+    assert original.ptr("ntypes") > len({a.nb_idx for a in original.atoms})
+    alternate = topology([("ALT", "B", 2.0)])
+    merged, _, _ = box._insert_sdr_ligands(original, "REF", [alternate])
+    path = tmp_path / "merged.prmtop"
+    merged.save(str(path))
+    loaded = pmd.load_file(str(path))
+    assert [r.name for r in loaded.residues] == ["ALA", "REF", "REF", "ALT", "LIP"]
+    def pair_values(parm, typ1, typ2):
+        idx = parm.parm_data["NONBONDED_PARM_INDEX"][
+            (typ1 - 1) * parm.ptr("ntypes") + typ2 - 1
+        ] - 1
+        return [parm.parm_data[k][idx] for k in ("LENNARD_JONES_ACOEF", "LENNARD_JONES_BCOEF")]
+
+    for i, old_i in enumerate([0, 1, 2, 1, 3]):
+        for j, old_j in enumerate([0, 1, 2, 1, 3]):
+            np.testing.assert_allclose(
+                pair_values(loaded, loaded.atoms[i].nb_idx, loaded.atoms[j].nb_idx),
+                pair_values(original, original.atoms[old_i].nb_idx, original.atoms[old_j].nb_idx),
+            )
+    original.parm_data["LENNARD_JONES_CCOEF"] = [0.0, 1.0]
+    with pytest.raises(ValueError, match="pair-specific"):
+        box._insert_sdr_ligands(original, "REF", [alternate])

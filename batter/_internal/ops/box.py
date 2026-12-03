@@ -89,6 +89,7 @@ _WATER_RESNAMES = {
 }
 _WATER_OXYGEN_NAMES = {"O", "OW", "OH2"}
 _PERIODIC_WATER_CLASH_DISTANCE = 1.8
+_BULK_LIGAND_WATER_CLEARANCE = 2.2
 _FE_NONWATER_VAC_COMPONENTS = {"d", "l", "z"}
 
 
@@ -995,7 +996,7 @@ def _write_membrane_water_chunks_from_build(
     box: Sequence[float],
     z_max: float | None = None,
     reference_z_period: float | None = None,
-    ligand_clash_cutoff: float = 2.2,
+    ligand_clash_cutoff: float = _BULK_LIGAND_WATER_CLEARANCE,
     max_waters_per_chunk: int = 8000,
 ) -> list[Path]:
     for pattern in (
@@ -2142,6 +2143,14 @@ def _restore_protein_resids_from_renum(atom_group, renum_df: pd.DataFrame) -> No
     residues = atom_group.select_atoms(_PROTEIN_WITH_TERMINAL_CAPS).residues
     if len(residues) == 0:
         return
+    chains = _renum_chain_ids_for_residues(residues, renum_df)
+    universe = residues.universe
+    segments = {segment.segid: segment for segment in universe.segments}
+    for residue, chain in zip(residues, chains):
+        if chain not in segments:
+            segments[chain] = universe.add_Segment(segid=chain)
+        residue.segment = segments[chain]
+        residue.atoms.chainIDs = chain
     residues.resids = _renum_old_resids_for_residues(residues, renum_df)
     _collapse_terminal_cap_resids_in_place(residues)
 
@@ -2804,13 +2813,86 @@ def _insert_sdr_ligands(reference, ligand_name, additions):
             coords[anchor] = bulk_dummy_position(bulk)
             reference.coordinates = coords
     stop = copies[1].atoms[-1].idx + 1
-    solute = reference[:stop]
+    first_new_residue = copies[1].idx + 1
+    original_atoms = len(reference.atoms)
+    original_residues = len(reference.residues)
+    # Merge complete parameter sets first. Slicing an AmberParm can discard
+    # atom types used exclusively in the other piece but retain their LJ tables.
+    if isinstance(reference, pmd.amber.AmberParm):
+        for part in (reference, *additions):
+            # ParmEd reconstructs the pair table from self interactions when
+            # combining. Unsupported pair-specific terms must never be dropped.
+            if part.has_NBFIX() or part.has_1012() or any(
+                part.parm_data.get("LENNARD_JONES_CCOEF", ())
+            ):
+                raise ValueError(
+                    "SDR topology assembly cannot combine pair-specific LJ, "
+                    "10-12 or 12-6-4 terms."
+                )
+        # The nonwater Amber reference may still declare water-only types.
+        # A fresh AmberParm from the parameterized Structure compacts unused
+        # types before ParmEd rebuilds the combined pair table.
+        combined = type(reference).from_structure(reference.copy(pmd.Structure))
+    else:
+        combined = copy.copy(reference)
     for ligand in additions:
-        solute += ligand
-    solute_size = len(solute.atoms)
-    if stop < len(reference.atoms):
-        solute += reference[stop:]
-    return solute, solute_size, copies[1].idx + 1
+        combined += ligand
+    added_atoms = len(combined.atoms) - original_atoms
+    if stop < original_atoms and added_atoms:
+        atoms = combined.atoms
+        residues = combined.residues
+        # The atom objects carry their coordinates and bonded interactions.
+        # Invalidate the old coordinate cache when changing their indices.
+        xyz = combined.coordinates
+        atoms[:] = atoms[:stop] + atoms[original_atoms:] + atoms[stop:original_atoms]
+        residues[:] = (
+            residues[:first_new_residue]
+            + residues[original_residues:]
+            + residues[first_new_residue:original_residues]
+        )
+        atoms.claim()
+        residues.claim()
+        if xyz is not None:
+            combined.coordinates = np.concatenate(
+                (xyz[:stop], xyz[original_atoms:], xyz[stop:original_atoms])
+            )
+        if isinstance(combined, pmd.amber.AmberParm):
+            combined.remake_parm()
+    return combined, stop + added_atoms, first_new_residue
+
+
+def _clear_water_for_bulk_copy(water_part, bulk_ligand, cell) -> int:
+    """Remove complete solvent residues intruding into the newly inserted bulk copy."""
+    from MDAnalysis.lib.distances import capped_distance
+    from MDAnalysis.lib.mdamath import box_volume
+
+    if cell is None or not np.isfinite(cell).all() or box_volume(cell) <= 0:
+        raise ValueError(
+            "SDR bulk-water placement requires the equilibrated periodic cell."
+        )
+    oxygens = [
+        a
+        for a in water_part.atoms
+        if _is_water_residue_name(a.residue.name) and a.atomic_number == 8
+    ]
+    heavy = [a.idx for a in bulk_ligand.atoms if a.atomic_number > 1]
+    if not heavy or not oxygens:
+        return 0
+    pairs = capped_distance(
+        bulk_ligand.coordinates[heavy],
+        water_part.coordinates[[a.idx for a in oxygens]],
+        _BULK_LIGAND_WATER_CLEARANCE,
+        box=cell,
+        return_distances=False,
+    )
+    clashing = {oxygens[j].residue.idx for j in pairs[:, 1]}
+    if clashing:
+        water_part.strip([a.residue.idx in clashing for a in water_part.atoms])
+        logger.info(
+            "Removed {} solvent molecules overlapping the alternate bulk ligand.",
+            len(clashing),
+        )
+    return len(clashing)
 
 
 def _replace_bulk_water_with_counterions(system, charge, ion_def, output):
@@ -2886,6 +2968,7 @@ def _create_box_d_abfe_diff_from_pre_fe(ctx: BuildContext) -> None:
     charge-balancing ligand copy, analogous to the x-component ParmEd combine.
     """
     sim = ctx.sim
+    work = ctx.working_dir
     build_dir = ctx.build_dir
     window_dir = ctx.window_dir
     amber_dir = ctx.amber_dir
@@ -2963,11 +3046,6 @@ def _create_box_d_abfe_diff_from_pre_fe(ctx: BuildContext) -> None:
         )
         _restore_protein_resids_from_renum(u_full, renum_df2)
         _restore_protein_resids_from_renum(u_vac, renum_df2)
-
-        chain_list = renum_df2.old_chain.values
-        chain_segments = {ch: u_full.add_Segment(segid=ch) for ch in chain_list}
-        for res, ch in zip(u_full.residues[: len(chain_list)], chain_list):
-            res.segment = chain_segments[ch]
 
     u_full.atoms.write(str(window_dir / "full.pdb"))
     u_vac.atoms.write(str(window_dir / "vac_orig.pdb"))
@@ -3876,19 +3954,6 @@ def create_box(ctx: BuildContext) -> None:
     _restore_protein_resids_from_renum(u_full, renum_df2)
     _restore_protein_resids_from_renum(u_vac, renum_df2)
 
-    # rebuild segments by chain
-    seg_txt = window_dir / "build_amber_renum.txt"
-    seg_df = pd.read_csv(
-        seg_txt,
-        sep=r"\s+",
-        header=None,
-        names=["old_resname", "old_chain", "old_resid", "new_resname", "new_resid"],
-    )
-    chain_list = renum_df2.old_chain.values
-    chain_segments = {ch: u_full.add_Segment(segid=ch) for ch in chain_list}
-    for res, ch in zip(u_full.residues[: len(chain_list)], chain_list):
-        res.segment = chain_segments[ch]
-
     u_full.atoms.write(str(window_dir / "full.pdb"))
     u_vac.atoms.write(str(window_dir / "vac_orig.pdb"))
 
@@ -3994,6 +4059,7 @@ def create_box_x(ctx: BuildContext) -> None:
     combined, solute_atom_count, _ = _insert_sdr_ligands(
         vac_p, res_ref, [alter_ligands_p_site, alter_ligands_p_solvent]
     )
+    _clear_water_for_bulk_copy(other_part_p, alter_ligands_p_solvent, combined.box)
     combined += other_part_p
 
     # Both physical endpoints add exactly one active copy of the alternate ligand.
@@ -4048,19 +4114,6 @@ def create_box_x(ctx: BuildContext) -> None:
         ["HIS", "HIE", "HIP", "HID"], "HIS"
     )
     _restore_protein_resids_from_renum(u_full, renum_df2)
-
-    # rebuild segments by chain
-    seg_txt = window_dir / "build_amber_renum.txt"
-    seg_df = pd.read_csv(
-        seg_txt,
-        sep=r"\s+",
-        header=None,
-        names=["old_resname", "old_chain", "old_resid", "new_resname", "new_resid"],
-    )
-    chain_list = renum_df2.old_chain.values
-    chain_segments = {ch: u_full.add_Segment(segid=ch) for ch in chain_list}
-    for res, ch in zip(u_full.residues[: len(chain_list)], chain_list):
-        res.segment = chain_segments[ch]
 
     u_full.atoms.write(str(window_dir / "full.pdb"))
 
