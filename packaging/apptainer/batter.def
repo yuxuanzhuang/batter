@@ -2,13 +2,13 @@ Bootstrap: docker
 From: ubuntu@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
 
 %files
-    runtime.tar.gz /tmp/batter-runtime.tar.gz
+    runtime.tar.gz /opt/batter-runtime.tar.gz
 
 %post
     set -eu
     mkdir -p /opt/batter
-    tar -xzf /tmp/batter-runtime.tar.gz -C /opt/batter
-    rm /tmp/batter-runtime.tar.gz
+    tar -xzf /opt/batter-runtime.tar.gz -C /opt/batter
+    rm /opt/batter-runtime.tar.gz
     ln -snf python /opt/batter/bin/amber.python
     if [ -L /opt/batter/bin/amber.conda ] && [ ! -e /opt/batter/bin/amber.conda ]; then
         rm /opt/batter/bin/amber.conda

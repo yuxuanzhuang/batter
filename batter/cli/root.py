@@ -14,7 +14,6 @@ from batter.utils.slurm_templates import seed_default_headers
 @click.version_option(version=__version__, prog_name="batter")
 def cli() -> None:
     """Root command group for BATTER."""
-    seed_default_headers()
 
 
 @cli.command("seed-headers")
