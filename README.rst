@@ -36,6 +36,10 @@ concurrently to your scheduler.
 Installation
 -------------------------------
 
+The Linux x86_64 Apptainer image (应用容器镜像) includes the CPU AmberTools engine
+and the native preparation workflow (原生准备流程). Build and use it with the
+`Apptainer release instructions <packaging/apptainer/README.md>`_.
+
 Clone the repository, initialize submodules, and create the environment:
 
 .. code-block:: bash

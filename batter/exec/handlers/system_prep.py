@@ -41,6 +41,7 @@ from batter.utils.builder_utils import (
 _PROTEIN_BREAK_CA_DISTANCE_CUTOFF_A = 10.0
 _PROTEIN_CAP_BOND_DISTANCE_CUTOFF_A = 1.9
 _PROTEIN_PEPTIDE_BOND_DISTANCE_CUTOFF_A = 1.9
+_PROTEIN_BREAK_CN_DISTANCE_CUTOFF_A = 2.5
 _CHAIN_ID_ALPHABET = string.ascii_uppercase + string.ascii_lowercase + string.digits
 _XY_ROTATION_REFINE_DEGREES = (45.0, 15.0, 5.0, 1.0)
 _PROTEIN_TERMINAL_CAP_RESNAMES = "ACE NMA NME NHE"
@@ -130,6 +131,15 @@ def _copy(src: Path, dst: Path) -> None:
     shutil.copy2(src, dst)
 
 
+def _normalize_input_ions(atoms) -> None:
+    mapping = {"SOD": "Na+", "NA": "Na+", "POT": "K+", "K": "K+", "CLA": "Cl-", "CL": "Cl-"}
+    for name, amber_name in mapping.items():
+        group = atoms[atoms.resnames == name]
+        if len(group):
+            group.names = amber_name
+            group.residues.resnames = amber_name
+
+
 def _chain_id_from_index(index: int) -> str:
     if index >= len(_CHAIN_ID_ALPHABET):
         raise ValueError(
@@ -139,11 +149,40 @@ def _chain_id_from_index(index: int) -> str:
     return _CHAIN_ID_ALPHABET[index]
 
 
-def _get_single_ca_position(residue) -> np.ndarray | None:
-    ca_atoms = residue.atoms.select_atoms("name CA")
-    if ca_atoms.n_atoms != 1:
+def _single_atom_position(residue, name: str) -> np.ndarray | None:
+    atoms = residue.atoms[residue.atoms.names == name]
+    if len(atoms) != 1:
         return None
-    return np.asarray(ca_atoms.positions[0], dtype=float)
+    return atoms.positions[0]
+
+
+def _pdb_termini(universe: mda.Universe) -> set[int]:
+    """Zero-based indices of atoms immediately before a source PDB TER record."""
+    if hasattr(universe, "_batter_pdb_termini"):
+        return universe._batter_pdb_termini
+    indices = set()
+    source = getattr(universe, "filename", None)
+    if source and Path(source).suffix.lower() == ".pdb":
+        last = -1
+        with open(source) as stream:
+            for line in stream:
+                record = line[:6].strip()
+                if record == "ENDMDL":
+                    break
+                if record in {"ATOM", "HETATM"}:
+                    last += 1
+                elif record == "TER" and last >= 0:
+                    indices.add(last)
+    if indices:
+        residue_indices = universe.atoms.resindices
+        for index in indices:
+            if index + 1 < len(residue_indices) and residue_indices[index] == residue_indices[index + 1]:
+                raise ValueError(
+                    f"{source}: TER inside a parsed residue at atom {index + 1}. "
+                    "Give residues on either side distinct chain IDs or residue identifiers."
+                )
+    universe._batter_pdb_termini = indices
+    return indices
 
 
 def _rotation_matrix_x(angle_deg: float) -> np.ndarray:
@@ -374,6 +413,7 @@ def _split_residues_on_breaks(
     if not residue_list:
         return [], []
 
+    termini = _pdb_termini(residue_list[0].universe)
     fragments: list[list[Any]] = [[residue_list[0]]]
     warnings: list[str] = []
 
@@ -388,7 +428,23 @@ def _split_residues_on_breaks(
             str(curr_residue.resname).strip() in _PROTEIN_TERMINAL_CAP_RESNAME_SET
         )
 
-        if not _consecutive_residues(
+        distance = None
+        if not (prev_is_cap or curr_is_cap):
+            prev_c = _single_atom_position(prev_residue, "C")
+            curr_n = _single_atom_position(curr_residue, "N")
+            if prev_c is not None and curr_n is not None:
+                distance = float(np.linalg.norm(prev_c - curr_n))
+                if distance > _PROTEIN_BREAK_CN_DISTANCE_CUTOFF_A:
+                    reasons.append(f"peptide C–N distance {distance:.2f} Å > {_PROTEIN_BREAK_CN_DISTANCE_CUTOFF_A} Å")
+        if (
+            int(prev_residue.atoms.indices[-1]) in termini
+            or {"OXT", "OT2"}.intersection(prev_residue.atoms.names)
+            or prev_residue.resname in {"NME", "NMA", "NHE"}
+            or curr_residue.resname == "ACE"
+        ):
+            reasons.append("explicit chain terminus")
+        peptide_connected = distance is not None and distance <= _PROTEIN_PEPTIDE_BOND_DISTANCE_CUTOFF_A
+        if not peptide_connected and not _consecutive_residues(
             prev_resid, getattr(prev_residue, "icode", ""),
             curr_resid, getattr(curr_residue, "icode", ""),
         ) and not (
@@ -396,8 +452,8 @@ def _split_residues_on_breaks(
         ):
             reasons.append(f"resid discontinuity ({prev_resid} -> {curr_resid})")
 
-        prev_ca = _get_single_ca_position(prev_residue)
-        curr_ca = _get_single_ca_position(curr_residue)
+        prev_ca = _single_atom_position(prev_residue, "CA")
+        curr_ca = _single_atom_position(curr_residue, "CA")
         if (
             prev_ca is not None
             and curr_ca is not None
@@ -635,15 +691,14 @@ def _protein_segid_overrides(universe: mda.Universe) -> tuple[dict[int, str], in
             segid_overrides[atom_index] = canonical_segid
         normalized_residue_keys.add(residue_key)
 
+    termini = _pdb_termini(universe)
     # Some membrane/protein builders change or omit the segid in the middle of
     # an otherwise continuous peptide chain.  Grouping residues by both chainID
     # and segid would then create artificial termini at that transition.  TLeap
     # adds OXT/H1/H2/H3 atoms at those false termini, and the added atoms can
     # overlap the original peptide junction badly enough to make minimization
-    # impossible.  When adjacent regular residues have sequential residue
-    # numbers and an explicit peptide-like C-N distance, treat geometry as the
-    # authoritative evidence of continuity and use one segid for the connected
-    # component.
+    # impossible. A peptide-like C–N distance supports continuity across
+    # author numbering gaps, unless the source declares a chain terminus.
     ordered_residue_keys = list(residue_atom_indices)
     peptide_components: list[list[tuple[str, int, str, str]]] = []
     current_component: list[tuple[str, int, str, str]] = []
@@ -653,14 +708,15 @@ def _protein_segid_overrides(universe: mda.Universe) -> tuple[dict[int, str], in
             continue
 
         prev_key = current_component[-1]
-        prev_chain_id, prev_resid, prev_code, prev_resname = prev_key
-        chain_id, resid, code, resname = residue_key
+        prev_chain_id, _, _, prev_resname = prev_key
+        chain_id, _, _, resname = residue_key
         peptide_connected = False
         if (
             prev_key not in ambiguous_residue_keys
             and residue_key not in ambiguous_residue_keys
             and chain_id == prev_chain_id
-            and _consecutive_residues(prev_resid, prev_code, resid, code)
+            and residue_atom_indices[prev_key][-1] not in termini
+            and not {"OXT", "OT2"}.intersection(universe.atoms[residue_atom_indices[prev_key]].names)
             and prev_resname not in _PROTEIN_TERMINAL_CAP_RESNAME_SET
             and resname not in _PROTEIN_TERMINAL_CAP_RESNAME_SET
         ):
@@ -770,13 +826,16 @@ def _write_pdb_with_normalized_protein_segids(
     Write a PDB while normalizing incomplete or inconsistent protein segids.
     """
     segid_overrides, normalized_count = _protein_segid_overrides(universe)
+    termini = _pdb_termini(universe)
     universe.atoms.write(output_path.as_posix())
-    if not segid_overrides:
+    if not segid_overrides and not termini:
         return normalized_count
 
     rewritten_lines: list[str] = []
     atom_counter = 0
     for line in output_path.read_text().splitlines(True):
+        if line[:6].strip() == "TER" and atom_counter - 1 in termini:
+            continue
         if line.startswith(("ATOM", "HETATM")):
             atom = universe.atoms[atom_counter]
             atom_counter += 1
@@ -787,6 +846,8 @@ def _write_pdb_with_normalized_protein_segids(
                     stripped = stripped.ljust(76)
                 line = f"{stripped[:72]}{canonical_segid:<4}{stripped[76:]}\n"
         rewritten_lines.append(line)
+        if line.startswith(("ATOM", "HETATM")) and atom_counter - 1 in termini:
+            rewritten_lines.append("TER\n")
 
     output_path.write_text("".join(rewritten_lines))
     return normalized_count
@@ -888,6 +949,8 @@ class _SystemPrepRunner:
         self.protein_align: str = "name CA and resid 60 to 250"
         self.receptor_ff: str = "protein.ff14SB"
         self.retain_lig_prot: bool = True
+        self.native_receptor_preparation = False
+        self.native_membrane_receptor = None
         self.ligand_ph: float = 7.4
         self.lipid_mol: List[str] = []
         self.membrane_simulation: bool = False
@@ -1214,17 +1277,46 @@ class _SystemPrepRunner:
             "byres (resname SOD POT CLA NA CL and around 5 (protein))"
         )
         logger.debug(f"Number of ion molecules: {ion_ag.n_residues}")
-        # normalize ion names
-        ion_ag.select_atoms("resname SOD").names = "Na+"
-        ion_ag.select_atoms("resname SOD").residues.resnames = "Na+"
-        ion_ag.select_atoms("resname NA").names = "Na+"
-        ion_ag.select_atoms("resname NA").residues.resnames = "Na+"
-        ion_ag.select_atoms("resname POT").names = "K+"
-        ion_ag.select_atoms("resname POT").residues.resnames = "K+"
-        ion_ag.select_atoms("resname CLA").names = "Cl-"
-        ion_ag.select_atoms("resname CLA").residues.resnames = "Cl-"
-        ion_ag.select_atoms("resname CL").names = "Cl-"
-        ion_ag.select_atoms("resname CL").residues.resnames = "Cl-"
+        if self.native_receptor_preparation or self.native_membrane_receptor is not None:
+            # The receptor coordinates, including retained structural solvent,
+            # received the same rigid alignment as the receptor heavy atoms.
+            receptor_water = u_prot.select_atoms("water or resname SPC SOL")
+            ion_names = "SOD NA Na+ CLA CL Cl- POT K K+"
+            receptor_ions = u_prot.select_atoms(f"resname {ion_names}")
+            known = (u_prot.select_atoms(_PROTEIN_WITH_TERMINAL_CAPS) | receptor_water | receptor_ions)
+            if self.lipid_mol:
+                known |= u_prot.select_atoms(f"resname {' '.join(self.lipid_mol)}")
+            unknown = u_prot.atoms - known
+            if len(unknown):
+                sites = [f"{r.resname} {r.atoms.chainIDs[0]}:{r.resid}{r.icode}" for r in unknown.residues]
+                raise ValueError(
+                    "Native receptor includes retained components without a supported BATTER "
+                    f"Amber topology path: {', '.join(sites)}. Supply a supported receptor or "
+                    "explicitly choose remove_resnames for components to omit."
+                )
+            # Replace an overlapping bath residue with the exact receptor copy.
+            # 2 Å is below a water–water oxygen separation in normal liquid water.
+            if len(receptor_water) or len(receptor_ions):
+                donors = receptor_water.select_atoms("name O OW OH2") | receptor_ions
+                if len(donors) != len(receptor_water.residues) + len(receptor_ions.residues):
+                    raise ValueError("A structural water or monatomic ion has ambiguous identity.")
+                for result in (water_ag, ion_ag):
+                    centres = result.select_atoms("name O OW OH2") if result is water_ag else result
+                    if len(centres):
+                        from MDAnalysis.lib.distances import capped_distance
+                        pairs = capped_distance(centres.positions, donors.positions, max_cutoff=2.,
+                                                box=u_sys.dimensions, return_distances=False)
+                        overlap = np.unique(centres.resindices[pairs[:, 0]])
+                        retained = result[~np.isin(result.resindices, overlap)]
+                        if result is water_ag:
+                            water_ag = retained
+                        else:
+                            ion_ag = retained
+                structural = mda.Merge(receptor_water | receptor_ions)
+                _normalize_input_ions(structural.atoms)
+                structural.atoms.chainIDs = "W"
+                comp_2_combined.append(structural.atoms)
+        _normalize_input_ions(ion_ag)
 
         water_ag = water_ag + ion_ag
         water_ag.chainIDs = "W"
@@ -1372,6 +1464,8 @@ class _SystemPrepRunner:
         receptor_ff: str = "protein.ff14SB",
         retain_lig_prot: bool = True,
         ligand_ph: float = 7.4,
+        receptor_prep: dict | None = None,
+        membrane_build: dict | None = None,
         lipid_mol: List[str] = [],
         lipid_ff: str = "lipid21",
         unbound_threshold: float | None = None,
@@ -1420,6 +1514,47 @@ class _SystemPrepRunner:
 
         # Directories
         self.ligands_folder.mkdir(parents=True, exist_ok=True)
+        prep_files = {}
+        if receptor_prep is not None:
+            from batter.config.receptor import ReceptorPrepConfig
+            from batter.systemprep.receptor import prepare_receptor
+
+            directory = self.ligands_folder / "receptor-preparation"
+            self._protein_input = str(prepare_receptor(
+                Path(self._protein_input), directory, ReceptorPrepConfig.model_validate(receptor_prep)
+            ))
+            self.native_receptor_preparation = True
+            for filename in ("receptor.pdb", "preparation.json", "atom_map.json"):
+                prep_files[filename] = manifest_artifact_path(self.output_dir, directory / filename)
+        if membrane_build is not None:
+            from batter.config.membrane import MembraneBuildConfig
+            from batter.systemprep.membrane import build_membrane
+
+            if not self.native_receptor_preparation:
+                from batter.systemprep.receptor import inspect_membrane_receptor
+                self.native_membrane_receptor = inspect_membrane_receptor(Path(self._protein_input))
+                accepted_source = self.ligands_folder / "membrane-build/receptor-input.pdb"
+                accepted_source.parent.mkdir(parents=True, exist_ok=True)
+                if accepted_source.resolve() != Path(self._protein_input).resolve():
+                    shutil.copyfile(self._protein_input, accepted_source)
+                self._protein_input = str(accepted_source)
+                self.native_membrane_receptor["source"] = manifest_artifact_path(
+                    self.output_dir, accepted_source
+                )
+            config = MembraneBuildConfig.model_validate(membrane_build)
+            directory = self.ligands_folder / "membrane-build"
+            poses = [
+                _ensure_pdb(Path(path), directory / "poses" / str(index))
+                for index, path in enumerate(self.ligand_dict.values())
+                if not is_apo_ligand_path(path)
+            ]
+            self._system_topology = str(build_membrane(
+                Path(self._protein_input), directory, config, ligand_pdbs=poses
+            ))
+            self.lipid_mol = config.lipid_names
+            self.membrane_simulation = True
+            for filename in ("membrane.pdb", "membrane.json"):
+                prep_files[filename] = manifest_artifact_path(self.output_dir, directory / filename)
         dssp_result = self._run_input_protein_dssp()
 
         # Box dimensions
@@ -1508,6 +1643,8 @@ class _SystemPrepRunner:
         # manifest for downstream steps
         manifest = {
             "layout_version": 2,
+            "preparation": prep_files,
+            **({"native_membrane_receptor": self.native_membrane_receptor} if self.native_membrane_receptor is not None else {}),
             "system_name": self._system_name,
             "reference": str(self.ligands_folder / "reference.pdb"),
             "docked": manifest_artifact_path(
@@ -1582,6 +1719,8 @@ def system_prep(step: Step, system: SimSystem, params: Dict[str, Any]) -> ExecRe
         system_name=sys_params["system_name"],
         protein_input=sys_params["protein_input"],
         system_topology=sys_params.get("system_input", None),
+        receptor_prep=sys_params.get("receptor_prep"),
+        membrane_build=sys_params.get("membrane_build"),
         ligand_paths=ligand_paths,
         anchor_atoms=list(sys_params.get("anchor_atoms", [])),
         ligand_anchor_atom=sys_params.get("ligand_anchor_atom"),
@@ -1621,11 +1760,14 @@ def system_prep(step: Step, system: SimSystem, params: Dict[str, Any]) -> ExecRe
     overrides_path.write_text(json.dumps(updates, indent=2))
 
     marker_rel = overrides_path.relative_to(system.root).as_posix()
+    prepared = [f"all-ligands/{item}" for item in manifest.get("preparation", {}).values()]
+    outputs.extend(system.root / item for item in prepared)
+    markers = [marker_rel, *prepared]
     register_phase_state(
         system.root,
         "system_prep",
-        required=[[marker_rel]],
-        success=[[marker_rel]],
+        required=[markers],
+        success=[markers],
     )
 
     logger.info(f"[system_prep] System preparation complete.")

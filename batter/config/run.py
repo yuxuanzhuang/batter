@@ -9,6 +9,8 @@ from pydantic import BaseModel, Field, ConfigDict, field_validator, model_valida
 from batter.config.defaults import DEFAULT_N_BOOTSTRAPS, DEFAULT_NTPR
 from batter.config.simulation import PROTOCOL_TO_FE_TYPE, SimulationConfig
 from batter.config.remd import RemdArgs
+from batter.config.membrane import MembraneBuildConfig
+from batter.config.receptor import ReceptorPrepConfig
 from batter.config.utils import (
     apo_ligand_source_path,
     coerce_yes_no,
@@ -125,6 +127,12 @@ class CreateArgs(BaseModel):
     system_coordinate: Optional[Path] = Field(
         None,
         description="Optional starting coordinates (e.g., INPCRD/RST7).",
+    )
+    membrane_build: MembraneBuildConfig | None = Field(
+        None, description="Build the periodic bilayer around the receptor with AmberTools."
+    )
+    receptor_prep: ReceptorPrepConfig | None = Field(
+        None, description="Select, repair and validate the receptor before system assembly."
     )
     protein_align: Optional[str] = Field(
         "name CA",
@@ -272,6 +280,29 @@ class CreateArgs(BaseModel):
         7.0,
         description="Maximum anchor-atom distance used during pose selection (Å).",
     )
+
+    @model_validator(mode="after")
+    def _check_preparation_inputs(self):
+        if (self.membrane_build is not None or self.receptor_prep is not None) and not self.protein_input:
+            raise ValueError("Native preparation requires create.protein_input.")
+        if self.receptor_prep is not None:
+            if ("receptor_ff" in self.receptor_prep.model_fields_set
+                    and self.receptor_prep.receptor_ff != self.receptor_ff):
+                raise ValueError("Receptor preparation and simulation must use the same create.receptor_ff.")
+            self.receptor_prep = ReceptorPrepConfig.model_validate({
+                **self.receptor_prep.model_dump(), "receptor_ff": self.receptor_ff
+            })
+        if self.membrane_build is None:
+            return self
+        if self.system_input or self.system_coordinate:
+            raise ValueError("Choose membrane_build or an externally prepared system_input.")
+        names = list(self.membrane_build.lipid_names)
+        if self.lipid_mol and set(self.lipid_mol) != set(names):
+            raise ValueError("create.lipid_mol conflicts with the requested membrane leaflets.")
+        if self.lipid_ff.lower() != "lipid21":
+            raise ValueError("membrane_build requires the Amber Lipid21 force field.")
+        self.lipid_mol = names
+        return self
 
     @field_validator("anchor_atoms", mode="before")
     @classmethod
@@ -560,6 +591,9 @@ class FESimArgs(BaseModel):
     buffer_y: float = Field(20.0, description="Box padding along Y (Å).")
     buffer_z: float = Field(20.0, description="Box padding along Z (Å).")
 
+    equilibration_profile: Literal["batter", "az_mdrun", "az_mdrun_amber_membrane"] = Field(
+        "batter", description="Shared system preparation schedule before MD or free-energy preparation."
+    )
     eq_steps: int = Field(
         1_000_000,
         ge=0,
@@ -847,6 +881,9 @@ class MDSimArgs(BaseModel):
 
     dt: float = Field(0.004, description="MD timestep (ps).")
     temperature: float = Field(298.15, description="Simulation temperature (K).")
+    equilibration_profile: Literal["batter", "az_mdrun", "az_mdrun_amber_membrane"] = Field(
+        "batter", description="Shared system preparation schedule before MD or free-energy preparation."
+    )
     eq_steps: int = Field(
         100_000,
         ge=0,
@@ -1343,6 +1380,8 @@ class RunConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_rbfe_section(self) -> "RunConfig":
+        if self.protocol == "asfe" and (self.create.membrane_build or self.create.receptor_prep):
+            raise ValueError("Receptor and membrane preparation require a protocol containing a receptor.")
         rbfe_protocols = {"rbfe", "rbfe_septop"}
         if self.rbfe is not None and self.protocol not in rbfe_protocols:
             raise ValueError("The 'rbfe' section is only valid for RBFE protocols.")
