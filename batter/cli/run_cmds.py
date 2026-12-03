@@ -36,6 +36,22 @@ from batter.orchestrate.run_support import (
 from batter.utils.slurm_templates import render_slurm_with_header_body
 
 
+def _submit_run_manager(script: str, slurm: SlurmConfig | None) -> None:
+    # Command-line flags take precedence over partition directives in site headers.
+    command = ["sbatch"]
+    if slurm and slurm.partition:
+        command.extend(["--partition", slurm.partition])
+    result = subprocess.run(
+        [*command, script], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+    )
+    if result.returncode:
+        detail = result.stderr.strip() or result.stdout.strip() or f"exit code {result.returncode}"
+        raise click.ClickException(f"sbatch rejected {script}: {detail}")
+    click.echo(f"Submitted jobscript: {script}")
+    click.echo(f"STDOUT: {result.stdout}")
+    click.echo(f"STDERR: {result.stderr}")
+
+
 def hash_run_input(yaml_path: Path, **options) -> str:
     """
     Return a stable hash for the YAML contents and CLI overrides.
@@ -424,16 +440,7 @@ def cmd_run(
             else:
                 f.write(_manager_command_with_status(run_cmd))
 
-        # submit slurm job
-        result = subprocess.run(
-            ["sbatch", f"{run_hash}_job_manager.sbatch"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        click.echo(f"Submitted jobscript: {run_hash}_job_manager.sbatch")
-        click.echo(f"STDOUT: {result.stdout}")
-        click.echo(f"STDERR: {result.stderr}")
+        _submit_run_manager(f"{run_hash}_job_manager.sbatch", cfg_for_validation.run.slurm)
         return
 
     run_from_yaml(
@@ -630,15 +637,9 @@ def cmd_run_exec(
             else:
                 f.write(_manager_command_with_status(run_cmd))
 
-        result = subprocess.run(
-            ["sbatch", f"{run_hash}_job_manager.sbatch"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
+        _submit_run_manager(
+            f"{run_hash}_job_manager.sbatch", run_overrides.get("slurm", manager_cfg.run.slurm)
         )
-        click.echo(f"Submitted jobscript: {run_hash}_job_manager.sbatch")
-        click.echo(f"STDOUT: {result.stdout}")
-        click.echo(f"STDERR: {result.stderr}")
         return
     try:
         run_from_yaml(

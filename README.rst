@@ -33,6 +33,9 @@ executed as an independent job. For example, 10 ligands × 24 lambda-windows yie
 concurrently to your scheduler.
 
 
+For the ADRB2–G1I membrane pilot, see the
+`remote handoff and Slurm submission commands (远程交接与作业提交) <HANDOFF.md>`_.
+
 Installation
 -------------------------------
 

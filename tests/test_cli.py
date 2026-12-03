@@ -311,6 +311,7 @@ def test_cli_run_slurm_submit_uses_header(monkeypatch, tmp_path: Path, runner: C
                 "output_folder": tmp_path / "out",
                 "run_id": "auto",
                 "dry_run": False,
+                "slurm": None,
                 "slurm_header_dir": header_root,
                 "allow_run_id_mismatch": False,
                 "email_on_completion": "dest@example.com",
@@ -392,6 +393,40 @@ def test_cli_run_slurm_submit_uses_header(monkeypatch, tmp_path: Path, runner: C
     assert f"run {yaml_path.resolve()} --slurm-submit" in script_text
     # sbatch invoked on the generated script
     assert scripts[0].name in calls["cmd"]
+
+
+@pytest.mark.parametrize("entry", ["run", "run-exec"])
+@pytest.mark.parametrize("override", [None, "owners"])
+def test_pilot_manager_partition(monkeypatch, tmp_path, runner, entry, override):
+    source = Path(__file__).resolve().parents[1] / "examples/adrb2_sdr_pilot.yaml"
+    execution = tmp_path / "executions" / "g1i-pilot"
+    stored = execution / "artifacts/config/run_config.yaml"
+    stored.parent.mkdir(parents=True)
+    shutil.copyfile(source, stored)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("batter.cli.run_cmds._preflight_required_packages_for_cli", lambda: None)
+    monkeypatch.setattr(
+        "batter.cli.run_cmds.render_slurm_with_header_body",
+        lambda *args, **kwargs: "#!/bin/bash\n#SBATCH -p old\n",
+    )
+    calls = []
+
+    def reject_submission(command, **kwargs):
+        calls.append(command)
+        return subprocess.CompletedProcess(command, 1, "", "partition unavailable")
+
+    monkeypatch.setattr("batter.cli.run_cmds.subprocess.run", reject_submission)
+    args = [entry, str(execution if entry == "run-exec" else stored), "--slurm-submit"]
+    if override:
+        args.extend(["--partition", override])
+    result = runner.invoke(cli, args)
+    (script,) = tmp_path.glob("*_job_manager.sbatch")
+    assert calls == [["sbatch", "--partition", override or "rondror,owners", script.name]]
+    assert result.exit_code == 1
+    assert "partition unavailable" in result.output
+    assert "Submitted jobscript" not in result.output
+    if override:
+        assert f"--partition {override}" in script.read_text()
 
 
 def test_cli_run_slurm_submit_checks_dependencies_before_sbatch(

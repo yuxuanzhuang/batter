@@ -1,0 +1,43 @@
+{
+  "energy_unit": "kcal/mol",
+  "force_unit": "kcal/mol/angstrom",
+  "direction": "bulk minus site on each single snapshot",
+  "snapshots": [
+    {
+      "coordinates": "full.inpcrd",
+      "amber_physical_delta": 378.6854799662251,
+      "openmm_physical_delta": 378.6938898024964,
+      "az_sdr_delta": 378.6943177265348,
+      "measured_ghost_delta": -5.400124791776761e-13,
+      "parity_difference": 0.00883776031022876,
+      "physical_force_difference_rms": [
+        0.0025335663179049442,
+        0.0025348988766895086
+      ]
+    },
+    {
+      "coordinates": "amber-min.rst7",
+      "amber_physical_delta": 111.96120978414547,
+      "openmm_physical_delta": 111.96669417823432,
+      "az_sdr_delta": 113.88775367435301,
+      "measured_ghost_delta": 1.9219217361499403,
+      "parity_difference": 0.004622154057599914,
+      "physical_force_difference_rms": [
+        0.0025049147270399075,
+        0.0025051879469982228
+      ]
+    },
+    {
+      "coordinates": "az-midpoint.rst7",
+      "amber_physical_delta": 63.151059526368044,
+      "openmm_physical_delta": 63.143959834531415,
+      "az_sdr_delta": 62.92628958559362,
+      "measured_ghost_delta": -0.21824375758922088,
+      "parity_difference": -0.006526183185201262,
+      "physical_force_difference_rms": [
+        0.0024733143395179362,
+        0.0024738228935266113
+      ]
+    }
+  ]
+}

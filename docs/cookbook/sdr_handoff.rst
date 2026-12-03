@@ -14,13 +14,17 @@ licensed GPU production and restart on this new model remain to be demonstrated.
 
 On branch ``review/az-mdrun-correctness``, use
 :download:`adrb2_sdr_pilot.yaml <../../examples/adrb2_sdr_pilot.yaml>`.
-Copy it, the original receptor and docked pose in their shared coordinate frame, and
-``inputs.sha256`` into a new working directory. The reviewed inputs are named
-``receptor.pdb`` and ``G1I.sdf``. On Linux, run from that directory with
-the branch's BATTER environment active.
+Copy the YAML and the contents listed below from the checkout into a fresh
+working directory. The input pair shares one coordinate frame. From the
+repository root in the branch's BATTER environment on Linux:
 
 .. code-block:: bash
 
+   work="$PWD/adrb2-g1i-work"
+   mkdir "$work"
+   cp -L examples/adrb2_sdr/{receptor.pdb,G1I.sdf,inputs.sha256,submit.sh} "$work/"
+   cp examples/adrb2_sdr_pilot.yaml "$work/"
+   cd "$work"
    sha256sum -c inputs.sha256
    batter run adrb2_sdr_pilot.yaml --dry-run --run-id g1i-stage
 
@@ -57,9 +61,11 @@ the production GTI controls. See :doc:`amber_compilation` and :doc:`slurm_header
 
 .. code-block:: bash
 
-   batter run adrb2_sdr_pilot.yaml --no-dry-run --only-equil --run-id g1i-pilot --slurm-submit
+   ./submit.sh equil
 
-Check the following before authorizing any production segment:
+The launcher passes ``--partition rondror,owners`` to BATTER. Slurm may place
+the manager and each simulation job on either eligible partition. Check
+the following before starting production:
 
 * Read the final root-mean-square gradient (均方根梯度) in ``mini2.complete.json``.
   The named profile requires ≤ 0.239006 kcal/mol/Å before heating. The archived
@@ -90,7 +96,7 @@ per window. It disables Monte Carlo water moves and replica exchange
 
 .. code-block:: bash
 
-   batter run adrb2_sdr_pilot.yaml --no-dry-run --full --run-id g1i-pilot --slurm-submit
+   ./submit.sh pilot
 
 Read the final step, temperature, potential, derivative with respect to λ,
 and cross-state energies in every window's native output. Verify that the
@@ -105,8 +111,8 @@ production water-move settings separately before scaling up.
 ----------------------------------------------------
 
 First replay the archived coordinates. Verify the system archive and image
-against their supplied SHA-256 checksums (校验和). From the working directory
-containing the archive and the two replay scripts, export ``IMAGE`` as the
+against their supplied SHA-256 checksums (校验和). From the repository directory
+``examples/adrb2_sdr/replay/``, export ``IMAGE`` as the
 absolute path of the verified SIF image and use an empty ``replay/`` directory.
 
 .. code-block:: bash

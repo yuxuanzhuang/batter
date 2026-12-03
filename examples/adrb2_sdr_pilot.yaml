@@ -28,6 +28,8 @@ run:
   dry_run: true
   on_failure: raise
   remd: "no"
+  slurm:
+    partition: "rondror,owners"
 fe_sim:
   equilibration_profile: az_mdrun_amber_membrane
   eq_steps: 10000
