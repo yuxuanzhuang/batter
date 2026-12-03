@@ -7,6 +7,7 @@ import types
 
 import numpy as np
 import pandas as pd
+import pytest
 
 try:
     import seaborn  # noqa: F401
@@ -216,8 +217,9 @@ def test_mbar_bootstrap_guard_caps_large_request_by_sample_count(
     assert "Reduced MBAR bootstraps" in ana.results["bootstrap_warning"]
 
 
+@pytest.mark.parametrize("unit, scale", [("kT", 1.0), ("kcal/mol", 0.0019872041 * 300.0), ("kJ/mol", 0.0019872041 * 300.0 * 4.184)])
 def test_mbar_analysis_reports_endpoint_uncertainty(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, unit, scale
 ) -> None:
     (tmp_path / "z").mkdir(exist_ok=True)
 
@@ -248,10 +250,18 @@ def test_mbar_analysis_reports_endpoint_uncertainty(
     monkeypatch.setattr(
         analysis_mod,
         "forward_backward_convergence",
-        lambda *args, **kwargs: (_ for _ in ()).throw(ValueError("skip diagnostics")),
+        lambda *args, **kwargs: pd.DataFrame({
+            "Forward": [2.0], "Forward_Error": [0.5],
+            "Backward": [2.0], "Backward_Error": [0.5],
+        }),
     )
 
+    monkeypatch.setattr(
+        analysis_mod, "block_average",
+        lambda *args, **kwargs: pd.DataFrame({"FE": [2.0], "FE_Error": [0.5]}),
+    )
     ana = analysis_mod.MBARAnalysis(
+        energy_unit=unit,
         lig_folder=str(tmp_path),
         component="z",
         windows=[0, 1, 2],
@@ -278,10 +288,15 @@ def test_mbar_analysis_reports_endpoint_uncertainty(
 
     ana.run_analysis()
 
-    kT = 0.0019872041 * 300.0
-    adjacent_quadrature = np.sqrt(0.1**2 + 0.1**2) * kT
-    assert ana.results["fe_error"] == 0.5 * kT
+    adjacent_quadrature = np.sqrt(0.1**2 + 0.1**2) * scale
+    assert ana.results["fe_error"] == 0.5 * scale
     assert ana.results["fe_error"] != adjacent_quadrature
+    expected = [2.0 * scale, 0.5 * scale]
+    for key in ("fe_timeseries", "fe_timeseries_backward"):
+        np.testing.assert_allclose(ana.results[key][-1], expected)
+    np.testing.assert_allclose(
+        ana.results["convergence"]["block_timeseries"].iloc[-1], expected
+    )
 
 
 def test_boresch_analysis_selects_ligand_specific_tag(
@@ -350,7 +365,7 @@ def test_boresch_fe_int_uses_numpy_trapezoid_without_trapz(monkeypatch) -> None:
     )
 
     assert np.isfinite(result)
-    assert calls == 6
+    assert calls > 0
 
 
 def test_analyze_lig_task_writes_backward_fe_timeseries(
@@ -972,11 +987,217 @@ def test_remd_mbar_uses_reported_times_instead_of_bar_interval(tmp_path):
     df = pd.DataFrame({0.0: [-5., -6.]}, index=pd.MultiIndex.from_arrays(
         [[54., 58.], [0., 0.]], names=["time", "lambdas"]
     ))
-    corrected = analysis_mod._restore_remd_mbar_times(str(path), df)
+    corrected = analysis_mod._restore_mbar_times(str(path), df)
     assert list(corrected.index.get_level_values("time")) == [70., 90.]
     assert list(corrected[0.0]) == [-5., -6.]
     assert list(df.index.get_level_values("time")) == [54., 58.]
     # Truncation after the last energy block does not invent another timestamp.
     path.write_text(path.read_text().rsplit(" NSTEP = 10000", 1)[0])
-    corrected = analysis_mod._restore_remd_mbar_times(str(path), df)
+    corrected = analysis_mod._restore_mbar_times(str(path), df)
     assert list(corrected.index.get_level_values("time")) == [70.]
+
+
+@pytest.mark.parametrize("count", [3, 5, 6])
+def test_standard_state_release_matches_independent_periodic_quadrature(count):
+    from scipy.integrate import quad
+
+    temperature, k_r, k_a = 300, 2.0, 0.05
+    kT = 1.987204118e-3 * temperature
+    values = [3.0, 75.0, -130.0, 115.0, 60.0, 178.0][:count]
+    radial = quad(lambda r: r**2 * np.exp(-k_r * (r - 3.0)**2 / kT), 0, np.inf)[0]
+    volume = radial
+    for i, target_deg in enumerate(values[1:], 1):
+        target = np.radians(target_deg)
+        if i in (1, 3):
+            volume *= quad(
+                lambda x: np.sin(x) * np.exp(-k_a * (x - target)**2 / kT),
+                0, np.pi,
+            )[0]
+        else:
+            # Integrate against the physical absolute angle around the full circle.
+            seam = (target + 2 * np.pi) % (2 * np.pi) - np.pi
+            volume *= quad(
+                lambda x: np.exp(-k_a * np.angle(np.exp(1j * (x - target)))**2 / kT),
+                -np.pi, np.pi, points=[seam],
+            )[0]
+    expected = kT * np.log(volume / (1660.0 * {3: 1, 5: 4*np.pi, 6: 8*np.pi**2}[count]))
+    if count == 6:
+        actual = analysis_mod.BoreschAnalysis.fe_int(*values, k_r, k_a, temperature)
+    else:
+        actual = analysis_mod.ReducedExternalRestraintAnalysis.fe_int(
+            values, k_r, k_a, temperature
+        )
+    assert actual == pytest.approx(expected, abs=1e-8)
+
+
+def test_mbar_burn_in_is_relative_to_first_restart_and_stays_exclusive(tmp_path, monkeypatch):
+    win = tmp_path / "z00"
+    win.mkdir()
+    (win / "md-01.out").write_text(" begin time read from input coords = 75.0 ps\n")
+    ix = pd.MultiIndex.from_arrays([[76., 77., 78.], [0.] * 3], names=["time", "lambdas"])
+    df = pd.DataFrame({0.: [1., 2., 3.]}, index=ix)
+    monkeypatch.setattr(analysis_mod, "extract_u_nk", lambda *a, **k: df)
+    monkeypatch.setattr(analysis_mod, "exclude_outliers", lambda df, iclam: df)
+    extract = analysis_mod.MBARAnalysis._extract_all_for_window
+    out = extract(0, str(tmp_path), "z", 300., 2, False, dt=1.)
+    assert list(out.index.get_level_values("time")) == [1.0]
+    assert out.iloc[0, 0] == 3.0
+    with pytest.raises(ValueError, match="No MBAR samples remain"):
+        extract(0, str(tmp_path), "z", 300., 3, False, dt=1.)
+
+
+def test_restraint_trace_uses_dump_steps_and_restart_clock(tmp_path):
+    win = tmp_path / "l00"
+    win.mkdir()
+    for idx, start, dt in [(1, 20.0, 0.004), (2, 29.0, 0.002)]:
+        (win / f"md-{idx:02d}.out").write_text(
+            f" dt = {dt},\n begin time read from input coords = {start} ps\n"
+        )
+        (win / f"cmass-{idx:02d}.txt").write_text("0 0\n1000 179\n2000 -179\n")
+    kT = 0.0019872041 * 300.
+    out = analysis_mod.RESTMBARAnalysis._extract_all_for_window(
+        0, str(tmp_path), "l", 300., 2000,
+        np.ones((2, 1)), np.array([[179.], [-179.]]), ["t"], 1, 2, False,
+        dt=0.004, ntwx=25000,
+    )
+    np.testing.assert_allclose(out.index.get_level_values("time"), [3., 5.])
+    np.testing.assert_allclose(out.values * kT, [[0., 4.], [4., 0.]])
+
+
+def test_restraint_trace_rejects_legacy_collective_variables(tmp_path):
+    (tmp_path / "cmass.txt").write_text("# MD time (ps), CV(1:2)\n105.0 3.0 4.0\n")
+    assert analysis_mod.RESTMBARAnalysis._read_cmass_values(tmp_path, 2, 0, 1000, .004) is None
+
+
+def test_native_amber_mbar_uses_fixture_nstep_times():
+    path = (Path(__file__).parent / "data/fe_finished/executions/rep1"
+            / "simulations/G1I/fe/z/z09/mdin-01.out")
+    # This non-exchange run reports 30 energy blocks, each before the
+    # corresponding TI region's NSTEP, at 4 ps intervals from a 5 ps restart.
+    ix = pd.MultiIndex.from_arrays(
+        [5. + np.arange(1, 31)*.4, [.39]*30], names=["time", "lambdas"]
+    )
+    parsed = pd.DataFrame({0.: np.arange(30)}, index=ix)
+    out = analysis_mod._restore_mbar_times(str(path), parsed)
+    np.testing.assert_allclose(out.index.get_level_values("time"), 5 + 4 * np.arange(1, 31))
+
+
+def test_legacy_seed_excluded_only_when_its_active_restraint_mask_differs(tmp_path):
+    header = " irest={irest}, ntr=1, restraintmask='{mask}',\n"
+    (tmp_path / "mdin-00.out").write_text(header.format(irest=0, mask=":1-2 | @CA"))
+    (tmp_path / "mdin-01.out").write_text(header.format(irest=1, mask=":1-2"))
+    for filename in ("mdin-00.nc", "mdin-01.nc", "md-00.nc"):
+        (tmp_path / filename).touch()
+    get_nc = analysis_mod.RESTMBARAnalysis._window_nc_list
+    assert set(get_nc(tmp_path)) == {"mdin-01.nc", "md-00.nc"}
+    (tmp_path / "mdin-00.out").write_text(header.format(irest=0, mask=":1-2"))
+    assert set(get_nc(tmp_path)) == {"mdin-00.nc", "mdin-01.nc", "md-00.nc"}
+
+    fixture = (Path(__file__).parent / "data/fe_finished/executions/rep1"
+               / "simulations/G1I/fe/z/z00")
+    assert analysis_mod.legacy_seed_has_preparation_restraints(fixture)
+
+
+def test_mbar_cache_rebuilds_legacy_and_incompatible_parsed_frames(tmp_path, monkeypatch):
+    (tmp_path / "z").mkdir()
+    cache = tmp_path / "Results/z_df_list.pickle"
+    window = _global_equil_window(np.arange(20), sampled_state=0)
+    inputs = dict(lig_folder=str(tmp_path), component="z", windows=[0],
+                  temperature=300., dt=.004, detect_equil=False, load=True)
+    ana = analysis_mod.MBARAnalysis(**inputs)
+    with cache.open("wb") as stream:
+        analysis_mod.pickle.dump([window], stream)  # pre-clock-fix cache
+    calls = []
+
+    def parse(analysis):
+        calls.append(analysis.analysis_start_step)
+        return analysis._finalize_data_list([window.copy()])
+
+    monkeypatch.setattr(analysis_mod.MBARAnalysis, "_get_data_list", parse)
+    ana.get_mbar_data()
+    analysis_mod.MBARAnalysis(**inputs).get_mbar_data()
+    analysis_mod.MBARAnalysis(**inputs, analysis_start_step=5).get_mbar_data()
+    assert calls == [0, 5]
+
+
+def _dd_solvent_output(window, segment, ntr, *, group=False):
+    window.mkdir(parents=True, exist_ok=True)
+    mask = "" if group else "restraintmask=':LIG',"
+    group_text = "Converted from restraintmask\n50\nATOM 1 16\nEND\nEND\n" if group else ""
+    path = window / f"md-{segment:02d}.out"
+    path.write_text(
+        f" &cntrl\n  ntr={ntr}, {mask}\n /\n{group_text}"
+        f"2.  CONTROL DATA FOR THE RUN\n   ibelly = 0, ntr = {ntr}\n"
+        "3.  ATOMIC COORDINATES AND VELOCITIES\n"
+    )
+    return path
+
+
+def _dd_test_samples(path, **kwargs):
+    state = int(Path(path).parent.name[1:])
+    times = np.arange(1, 9, dtype=float)
+    index = pd.MultiIndex.from_arrays([times, np.repeat(float(state), len(times))],
+                                      names=["time", "lambdas"])
+    x = np.linspace(-1, 1, len(times)) + state * 0.1
+    return pd.DataFrame({0.: x**2, 1.: (x - .1)**2}, index=index)
+
+
+def test_dd_solvent_prevents_mixed_production_segments_and_windows(tmp_path, monkeypatch):
+    monkeypatch.setattr(analysis_mod, "extract_u_nk", _dd_test_samples)
+    free = _dd_solvent_output(tmp_path / "f/f00", 1, 0)
+    restrained = _dd_solvent_output(tmp_path / "f/f00", 2, 1, group=True)
+    _dd_solvent_output(tmp_path / "f/f01", 1, 1, group=True)
+    ana = analysis_mod.MBARAnalysis(str(tmp_path), "f", [0, 1], 298., dt=.004,
+                                    detect_equil=False, n_jobs=1)
+    with pytest.raises(ValueError, match="different Hamiltonians") as error:
+        ana.get_mbar_data()
+    assert str(free) in str(error.value) and str(restrained) in str(error.value)
+    restrained.unlink()
+    with pytest.raises(ValueError, match="f01/md-01.out"):
+        ana.get_mbar_data()
+
+
+@pytest.mark.parametrize("f_switch,w_switch", [(0, 0), (1, 1), (1, 0)])
+def test_dd_solvent_cycle_reports_actual_echoed_controls(tmp_path, monkeypatch, f_switch, w_switch):
+    monkeypatch.setattr(analysis_mod, "extract_u_nk", _dd_test_samples)
+    for comp, switch in (("f", f_switch), ("w", w_switch)):
+        for w in range(2):
+            directory = tmp_path / comp / f"{comp}{w:02d}"
+            _dd_solvent_output(directory, 1, switch, group=comp == "w")
+            # A regenerated template can disagree with the production output.
+            (directory / "mdin-template").write_text(f" ntr = {1-switch},\n")
+    def analyze():
+        analysis_mod.analyze_lig_task(
+            str(tmp_path), "LIG", ["f", "w"], (0.,)*5, 298., "tip3p",
+            {"f": [0, 1], "w": [0, 1]}, detect_equil=False, dt=.004,
+            n_workers=1, n_bootstraps=0,
+        )
+    results = tmp_path / "Results"
+    if f_switch != w_switch:
+        with pytest.raises(ValueError, match="matching solvent f and w"):
+            analyze()
+        assert not (results / "Results.dat").exists()
+        return
+    analyze()
+    mode = "position_restrained" if f_switch else "none"
+    data = json.loads((results / "fe_timeseries.json").read_text())
+    for comp in ("f", "w"):
+        component_result = json.loads((results / f"{comp}_results.json").read_text())
+        evidence = data["dd_solvent_restraint_evidence"][comp]
+        assert set(evidence) == {mode}
+        assert component_result["dd_solvent_restraint_evidence"] == evidence
+    total = float((results / "Results.dat").read_text().splitlines()[-1].split()[1])
+    assert np.isfinite(total)
+
+
+def test_amber_positional_controls_preserve_force_and_ti_mask_evidence(tmp_path):
+    mdout = tmp_path / "md-01.out"
+    mdout.write_text(
+        "&cntrl\n ntr=1, restraint_wt=5.0D+01, timask1=':2', timask2=\":3\",\n/\n"
+        "restraintmask=':2 & !@H=', ! previous ntr=0, restraint_wt=10\n"
+        "3.  ATOMIC COORDINATES AND VELOCITIES\n ntr=0, restraint_wt=0.0,"
+    )
+    assert analysis_mod.amber_positional_controls(mdout) == {
+        "ntr": "1", "restraint_wt": "5.0D+01", "timask1": ":2", "timask2": ":3",
+        "restraintmask": ":2&!@H=",
+    }

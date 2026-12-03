@@ -6,6 +6,7 @@ import glob
 import json
 import math
 import pickle
+import tempfile
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import List, Dict, Tuple, Optional
@@ -33,6 +34,7 @@ import seaborn as sns
 import matplotlib.pyplot as plt
 
 from batter.utils import run_with_log, cpptraj
+from batter.utils.amber_controls import amber_positional_controls, legacy_seed_has_preparation_restraints
 from batter.config.defaults import DEFAULT_N_BOOTSTRAPS
 from batter.analysis.utils import exclude_outliers
 
@@ -152,8 +154,42 @@ class SilenceAlchemlybOnly:
 
 
 
-def _restore_remd_mbar_times(filename: str, df: pd.DataFrame) -> pd.DataFrame:
-    """Use reported times for Amber REMD MBAR blocks, not the input cadence.
+_AMBER_NUMBER = r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[EeDd][+-]?\d+)?"
+
+
+def _amber_segment_clock(mdout: Path) -> tuple[float | None, float | None]:
+    """Read the restart time and integration time step from an Amber mdout header."""
+    segment_dt = None
+    with mdout.open() as stream:
+        for line in stream:
+            if match := re.search(rf"\bdt\s*=\s*({_AMBER_NUMBER})", line, re.I):
+                segment_dt = float(match[1].lower().replace("d", "e"))
+            if match := re.search(
+                rf"begin time read from input coords\s*=\s*({_AMBER_NUMBER})", line, re.I
+            ):
+                return float(match[1].lower().replace("d", "e")), segment_dt
+            if " NSTEP =" in line:
+                break
+    return None, segment_dt
+
+
+def _combine_dd_solvent_evidence(records) -> dict[str, str]:
+    """Preserve one source for each observed solvent positional-restraint state."""
+    evidence = {}
+    for record in records:
+        for mode, source in record.items():
+            evidence.setdefault(mode, source)
+    if "none" in evidence and "position_restrained" in evidence:
+        raise ValueError(
+            "Cannot combine traditional DD solvent production from different Hamiltonians: "
+            f"free (ntr=0) in {evidence['none']} and position-restrained (ntr=1) in "
+            f"{evidence['position_restrained']}. Analyze matching solvent f and w windows."
+        )
+    return evidence
+
+
+def _restore_mbar_times(filename: str, df: pd.DataFrame) -> pd.DataFrame:
+    """Use reported Amber times when energy blocks pair with NSTEP records.
 
     These outputs print each MBAR block immediately before its NSTEP record.
     The effective output cadence can differ from bar_intervall (e.g. 20 ps
@@ -174,14 +210,18 @@ def _restore_remd_mbar_times(filename: str, df: pd.DataFrame) -> pd.DataFrame:
                 if match:
                     times.append(float(match.group(1).replace("D", "e").replace("d", "e")))
                     pending = False
-    if not is_remd or not blocks:
+    if not blocks:
+        return df
+    if not is_remd and (not times or len(times) + int(pending) != blocks):
+        # Some non-exchange runs write several energy blocks per NSTEP. There
+        # is no unique block-to-record pairing; keep the native parser cadence.
         return df
     # A wall-time cutoff can leave a complete energy block without its timestamp.
     if pending and len(df) == len(times) + 1:
-        logger.warning(f"Dropping final REMD MBAR sample without a timestamp: {filename}")
+        logger.warning(f"Dropping final MBAR sample without a timestamp: {filename}")
         df = df.iloc[:-1]
     if len(times) != len(df) or not np.all(np.isfinite(times)):
-        raise ValueError(f"Cannot align {len(df)} REMD MBAR samples with {len(times)} reported timestamps: {filename}")
+        raise ValueError(f"Cannot align {len(df)} MBAR samples with {len(times)} reported timestamps: {filename}")
     result = df.copy()
     result.index = pd.MultiIndex.from_arrays(
         [times, *[df.index.get_level_values(i) for i in range(1, df.index.nlevels)]],
@@ -307,6 +347,7 @@ class FEAnalysisBase(ABC):
             "effective_n_bootstraps",
             "bootstrap_sample_counts",
             "bootstrap_warning",
+            "dd_solvent_restraint_evidence",
         ):
             if key in self.results:
                 payload[key] = self.results[key]
@@ -380,6 +421,8 @@ class MBARAnalysis(FEAnalysisBase):
             raise ValueError("energy_unit must be 'kcal/mol', 'kJ/mol', or 'kT'")
         self.energy_unit = energy_unit
         self.kT = 0.0019872041 * self.temperature
+
+        self._output_scale = {"kT": 1.0, "kcal/mol": self.kT, "kJ/mol": 4.184 * self.kT}[energy_unit]
 
         self.analysis_start_step = max(0, int(analysis_start_step))
         self.dt = float(dt) if dt is not None else 0.0
@@ -693,12 +736,34 @@ class MBARAnalysis(FEAnalysisBase):
         )
         return filtered, diagnostics
 
+    def _cache_settings(self) -> dict:
+        return {
+            "parser_version": 3,
+            "analyzer": type(self).__name__,
+            "component": self.component,
+            "windows": list(self.windows),
+            "temperature": self.temperature,
+            "analysis_start_step": self.analysis_start_step,
+            "detect_equil": self.detect_equil,
+            "dt": self.dt,
+            "ntwx": self.ntwx,
+        }
+
     def _finalize_data_list(
         self, df_list: List[pd.DataFrame]
     ) -> List[pd.DataFrame]:
         """Apply global equilibration, annotate, and persist parsed MBAR data."""
+        solvent_evidence = {}
+        if self.component in {"f", "w"}:
+            solvent_evidence = _combine_dd_solvent_evidence(
+                df.attrs["dd_solvent_restraint_evidence"] for df in df_list
+            )
         df_list, equilibration = self._apply_global_equilibration(df_list)
         for df in df_list:
+            if solvent_evidence:
+                # alchemlyb requires all windows to carry identical attributes.
+                df.attrs["dd_solvent_restraint_evidence"] = solvent_evidence
+            df.attrs["batter_parse_settings"] = self._cache_settings()
             df.attrs["temperature"] = self.temperature
             df.attrs["energy_unit"] = "kT"
 
@@ -724,8 +789,15 @@ class MBARAnalysis(FEAnalysisBase):
             f"{self.result_folder}/{self.component}_df_list_attrs.json", "w"
         ) as f:
             json.dump(_json_safe(df_list_attrs), f, indent=2)
-        with open(f"{self.result_folder}/{self.component}_df_list.pickle", "wb") as f:
-            pickle.dump(df_list, f)
+        cache = Path(self.result_folder) / f"{self.component}_df_list.pickle"
+        with tempfile.NamedTemporaryFile(dir=cache.parent, delete=False) as stream:
+            temporary = Path(stream.name)
+            try:
+                pickle.dump(df_list, stream)
+                stream.close()
+                temporary.replace(cache)
+            finally:
+                temporary.unlink(missing_ok=True)
         return df_list
 
     def _effective_n_bootstraps(self) -> int:
@@ -783,15 +855,8 @@ class MBARAnalysis(FEAnalysisBase):
         """Use the final MBAR estimate as a constant series for short runs."""
         fe = float(self.results["fe"])
         fe_error = float(self.results["fe_error"])
-        if self.energy_unit == "kcal/mol":
-            fe_kT = fe / self.kT
-            fe_error_kT = fe_error / self.kT
-        elif self.energy_unit == "kJ/mol":
-            fe_kT = fe / (self.kT * 4.184)
-            fe_error_kT = fe_error / (self.kT * 4.184)
-        else:
-            fe_kT = fe
-            fe_error_kT = fe_error
+        fe_kT = fe / self._output_scale
+        fe_error_kT = fe_error / self._output_scale
 
         fractions = np.linspace(0.1, 1.0, n_points)
         result_series = np.column_stack(
@@ -837,14 +902,41 @@ class MBARAnalysis(FEAnalysisBase):
         of per-window frames is available via :attr:`data_list`.
         """
         pkl = f"{self.result_folder}/{self.component}_df_list.pickle"
+        df_list = None
         if self.load and os.path.exists(pkl):
-            with open(pkl, "rb") as f:
-                df_list = pickle.load(f)
+            try:
+                with open(pkl, "rb") as f:
+                    cached = pickle.load(f)
+            except (EOFError, pickle.UnpicklingError):
+                cached = None
+            if isinstance(cached, list) and len(cached) == len(self.windows) and all(
+                isinstance(df, pd.DataFrame)
+                and df.attrs.get("batter_parse_settings") == self._cache_settings()
+                for df in cached
+            ):
+                df_list = cached
                 logger.debug(f"[MBARAnalysis] Loaded cached data from {pkl}")
-        else:
+            else:
+                logger.info(f"[MBARAnalysis] Rebuilding incompatible parsed data in {pkl}")
+        if df_list is None:
             logger.debug(f"[MBARAnalysis] Parsing data for component {self.component}")
             df_list = self._get_data_list()
 
+        if self.component in {"f", "w"}:
+            evidence = df_list[0].attrs["dd_solvent_restraint_evidence"]
+            self.results["dd_solvent_restraint_evidence"] = evidence
+            if "unverified" in evidence:
+                logger.warning(
+                    "Could not verify active Cartesian restraints in DD solvent production {}.",
+                    evidence["unverified"],
+                )
+            if "position_restrained" in evidence:
+                logger.warning(
+                    "DD solvent production in {} has ntr=1. In standard historical BATTER f/w inputs "
+                    "this restrains every ligand atom. The solvent-leg estimate includes no "
+                    "release correction for Cartesian restraints.",
+                    evidence["position_restrained"],
+                )
         self._data_list = df_list
         # get reduced df_list by substracting the reference U from the lambda simulation
         self._data_list = [df.subtract(df.iloc[:, i], axis=0) for i, df in enumerate(self._data_list)]
@@ -865,15 +957,8 @@ class MBARAnalysis(FEAnalysisBase):
         # Use MBAR's end-to-end uncertainty; adjacent window errors are correlated.
         err_kT = mbar.d_delta_f_.iloc[0, -1]
 
-        if self.energy_unit == "kcal/mol":
-            self.results["fe"] = float(delta_kT * self.kT)
-            self.results["fe_error"] = float(err_kT * self.kT)
-        elif self.energy_unit == "kJ/mol":
-            self.results["fe"] = float(delta_kT * self.kT * 4.184)
-            self.results["fe_error"] = float(err_kT * self.kT * 4.184)
-        else:  # kT
-            self.results["fe"] = float(delta_kT)
-            self.results["fe_error"] = float(err_kT)
+        self.results["fe"] = float(delta_kT * self._output_scale)
+        self.results["fe_error"] = float(err_kT * self._output_scale)
 
         # plot mbar.delta_f_.T[0] to see the free energy differences between all windows (debug)
         # with error bars from mbar.d_delta_f_.T[0]
@@ -913,11 +998,11 @@ class MBARAnalysis(FEAnalysisBase):
                 )
                 self.results["convergence"]["time_convergence"] = tc
 
-                # forward/backward times (MultiIndex) + FE arrays (in kcal/mol)
-                forward_FE = tc.Forward.values * self.kT
-                forward_FE_err = tc.Forward_Error.values * self.kT
-                backward_FE = tc.Backward.values * self.kT
-                backward_FE_err = tc.Backward_Error.values * self.kT
+                # forward/backward times (MultiIndex) + FE arrays in the requested output unit
+                forward_FE = tc.Forward.values * self._output_scale
+                forward_FE_err = tc.Forward_Error.values * self._output_scale
+                backward_FE = tc.Backward.values * self._output_scale
+                backward_FE_err = tc.Backward_Error.values * self._output_scale
 
                 # fe_timeseries: N x 2 array (value, stderr)
                 self.results["fe_timeseries"] = np.column_stack(
@@ -936,8 +1021,8 @@ class MBARAnalysis(FEAnalysisBase):
                 )
                 self.results["convergence"]["block_convergence"] = ba
 
-                block_FE = ba.FE.values * self.kT
-                block_FE_err = ba.FE_Error.values * self.kT
+                block_FE = ba.FE.values * self._output_scale
+                block_FE_err = ba.FE_Error.values * self._output_scale
                 # pack in a simple dataframe with sequential fraction labels
                 self.results["convergence"]["block_timeseries"] = pd.DataFrame(
                     {"FE": block_FE, "FE_Error": block_FE_err},
@@ -1008,6 +1093,10 @@ class MBARAnalysis(FEAnalysisBase):
 
             mdouts = sorted(set(mdouts), key=_idx)
 
+        if legacy_seed_has_preparation_restraints(Path(win_dir)):
+            mdouts = [fn for fn in mdouts if Path(fn).name != "mdin-00.out"]
+            logger.info(f"Skipping legacy mdin-00 preparation restraints in {win_dir}.")
+
         if not mdouts:
             raise FileNotFoundError(f"No Amber out files in {win_dir}")
 
@@ -1016,6 +1105,8 @@ class MBARAnalysis(FEAnalysisBase):
         )
 
         dfs = []
+        solvent_observations = []
+        origin = None
         with SilenceAlchemlybOnly():
             for fn in mdouts:
                 try:
@@ -1029,31 +1120,39 @@ class MBARAnalysis(FEAnalysisBase):
                         )
                         continue
                     raise
-                df_part = _restore_remd_mbar_times(fn, df_part)
-                dfs.append(df_part)
+                df_part = _restore_mbar_times(fn, df_part)
+                if not df_part.empty:
+                    if not dfs:
+                        origin, _ = _amber_segment_clock(Path(fn))
+                    if component in {"f", "w"}:
+                        cutoff = (origin or 0.0) + analysis_start_step * dt
+                        if not analysis_start_step or np.any(MBARAnalysis._time_values(df_part) > cutoff):
+                            # GROUP-card conversion removes restraintmask from the
+                            # namelist but leaves ntr=1. The executed mdout takes
+                            # precedence over any regenerated template or config.
+                            ntr = amber_positional_controls(Path(fn)).get("ntr")
+                            mode = {"0": "none", "1": "position_restrained"}.get(ntr, "unverified")
+                            solvent_observations.append({mode: fn})
+                    dfs.append(df_part)
 
         if not dfs:
             raise FileNotFoundError(f"No parseable Amber out files in {win_dir}")
 
+        solvent_evidence = _combine_dd_solvent_evidence(solvent_observations)
         df = pd.concat(dfs)
 
-        # Drop early frames if requested (convert steps -> ps)
+        # Amber timestamps include preparation time carried by the first restart.
+        start_ps = (origin or 0.0) + analysis_start_step * dt
         if analysis_start_step > 0:
-            threshold = analysis_start_step * dt
-            if threshold > df.index.get_level_values(0).max():
-                raise ValueError(
-                    f"[MBARAnalysis] {component}{win_i:02d} WARNING: "
-                    f"analysis_start_step={analysis_start_step} exceeds max time "
-                    f"in data ({df.index.get_level_values(0).max()/dt:.0f} steps)! "
-                )
-
-            else:
-                logger.debug(
-                    f"[MBARAnalysis] {component}{win_i:02d} dropping frames <= {threshold} ps "
-                )
-                df = df[df.index.get_level_values(0) > threshold]
-                # reduce index to start from zero time
-                df.index = df.index.map(lambda t: (t[0] - threshold, *t[1:]))
+            times = df.index.get_level_values("time")
+            df = df[times > start_ps]
+        if df.empty:
+            raise ValueError(
+                f"No MBAR samples remain for {component}{win_i:02d} after "
+                f"analysis_start_step={analysis_start_step} ({start_ps:g} ps on the Amber clock)."
+            )
+        if start_ps:
+            df.index = df.index.map(lambda t: (t[0] - start_ps, *t[1:]))
         # Mixed precision spikes guard
         unfiltered_df = df
         df = exclude_outliers(df, iclam=win_i)
@@ -1071,15 +1170,11 @@ class MBARAnalysis(FEAnalysisBase):
         # ref = df.iloc[:, win_i]
         # df = df.subtract(ref, axis=0)
 
+        if solvent_evidence:
+            df.attrs["dd_solvent_restraint_evidence"] = solvent_evidence
         logger.debug(
             f"[MBARAnalysis] {component}{win_i:02d} final data shape: {df.shape}"
         )
-        if df.empty:
-            # reuse the full df
-            df = pd.concat(dfs)
-            logger.warning(
-                f"[MBARAnalysis] {component}{win_i:02d} WARNING: returning untruncated data!"
-            )
         return df
 
     def _get_data_list(self) -> List[pd.DataFrame]:
@@ -1160,6 +1255,8 @@ class RESTMBARAnalysis(MBARAnalysis):
                     continue
                 seen.add(path.name)
                 nc_list.append(path.name)
+        if "mdin-00.nc" in nc_list and legacy_seed_has_preparation_restraints(win_dir):
+            nc_list.remove("mdin-00.nc")
         return nc_list
 
     @staticmethod
@@ -1200,10 +1297,32 @@ class RESTMBARAnalysis(MBARAnalysis):
 
         rows: list[list[float]] = []
         times: list[float] = []
-        frame_idx = 0
+        production_origin = None
+        last_time = 0.0
+        cutoff = analysis_start_step * dt
         for cmass_path in cmass_paths:
+            offset = last_time
+            segment_dt = dt
+            # Segmented DUMPAVE rows use steps local to each restart. The paired
+            # mdout also accounts for unsampled tails and timestep recovery.
+            if cmass_path.stem.startswith("cmass-"):
+                suffix = cmass_path.stem.removeprefix("cmass-")
+                for prefix in ("md-", "mdin-"):
+                    mdout = win_dir / f"{prefix}{suffix}.out"
+                    if mdout.is_file():
+                        start, recorded_dt = _amber_segment_clock(mdout)
+                        segment_dt = recorded_dt or dt
+                        if start is not None:
+                            if production_origin is None:
+                                production_origin = start - last_time
+                            offset = start - production_origin
+                        break
             with open(cmass_path, "r") as fin:
                 for line in fin:
+                    # Historical NFE collective-variable files used the same
+                    # filename and label column zero as MD time, not MD steps.
+                    if line.startswith("#") and ("NFE%PMD" in line or "MD time (ps)" in line):
+                        return None
                     cols = line.split()
                     if not cols or cols[0].startswith("#"):
                         continue
@@ -1229,15 +1348,11 @@ class RESTMBARAnalysis(MBARAnalysis):
                     if raw_step <= 0:
                         continue
 
-                    frame_idx += 1
-                    frame_step = frame_idx * ntwx if ntwx > 0 else raw_step
-                    if frame_step <= analysis_start_step:
+                    last_time = offset + raw_step * segment_dt
+                    if last_time <= cutoff or math.isclose(last_time, cutoff, rel_tol=1e-12):
                         continue
                     rows.append(values)
-                    if ntwx > 0:
-                        times.append((frame_step - analysis_start_step) * dt)
-                    else:
-                        times.append(float(frame_idx))
+                    times.append(last_time - cutoff)
 
         if not rows:
             raise ValueError(
@@ -1402,7 +1517,7 @@ class RESTMBARAnalysis(MBARAnalysis):
             start_idx = max(0, int(analysis_start_step))
             if analysis_start_step > 0 and ntwx > 0:
                 start_idx = max(
-                    0, int(math.ceil(analysis_start_step / float(ntwx)))
+                    0, analysis_start_step // ntwx
                 )
             if start_idx > 0:
                 logger.debug(
@@ -1411,6 +1526,11 @@ class RESTMBARAnalysis(MBARAnalysis):
                     f"{analysis_start_step}, ntwx={ntwx})"
                 )
                 val = val[start_idx:]
+            if len(val) == 0:
+                raise ValueError(
+                    f"No trajectory frames remain for {component}{win_i:02d} "
+                    f"after analysis_start_step={analysis_start_step}."
+                )
             if ntwx > 0:
                 frame_steps = (
                     np.arange(start_idx + 1, start_idx + len(val) + 1, dtype=float)
@@ -1422,30 +1542,16 @@ class RESTMBARAnalysis(MBARAnalysis):
         else:
             val, mbar_time = cmass_data
 
-        for r in range(num_rest):
-            if rty[r] != "t":
-                continue
-            low = val[:, r] < req[win_i, r] - 180.0
-            high = val[:, r] > req[win_i, r] + 180.0
-            val[low, r] += 360.0
-            val[high, r] -= 360.0
-
-        # reduced potential at this window
-        if component != "u":
-            if rfc[win_i, 0] == 0:  # guard tiny zeros
-                tmp = np.ones((num_rest,), np.float64) * 1e-3
-                u = np.sum(tmp * (val - req[win_i]) ** 2 / kT, axis=1)
-            else:
-                u = np.sum(rfc[win_i] * (val - req[win_i]) ** 2 / kT, axis=1)
-        else:
-            u = (rfc[win_i, 0] * (val[:, 0] - req[win_i, 0]) ** 2) / kT
-
-        Upot = np.zeros((num_win, len(u)), np.float64)
+        torsions = np.asarray(rty) == "t"
+        Upot = np.zeros((num_win, len(val)), dtype=float)
         for w in range(num_win):
-            if component != "u":
-                Upot[w] = np.sum(rfc[w] * (val - req[w]) ** 2 / kT, axis=1)
+            delta = val - req[w]
+            # A configuration must be evaluated relative to each target state.
+            delta[:, torsions] = (delta[:, torsions] + 180.0) % 360.0 - 180.0
+            if component == "u":
+                Upot[w] = rfc[w, 0] * delta[:, 0] ** 2 / kT
             else:
-                Upot[w] = (rfc[w, 0] * (val[:, 0] - req[w, 0]) ** 2) / kT
+                Upot[w] = np.sum(rfc[w] * delta**2, axis=1) / kT
 
         # Pack like alchemlyb (time,lambdas) MultiIndex
         win_i_list = np.arange(num_win, dtype=np.float64)
@@ -1497,12 +1603,6 @@ class BoreschAnalysis(FEAnalysisBase):
         """
         logger.debug("Running analytical analysis for Boresch restraint")
 
-        def _extract_r2_val(line: str) -> float:
-            m = re.search(r"\br2=\s*([+-]?\d+(?:\.\d+)?)", line)
-            if not m:
-                raise ValueError(f"Couldn't find r2= value in line: {line}")
-            return float(m.group(1))
-
         # Read disang file to get anchor atoms
         with open(self.disangfile, "r") as f_in:
             lines = [line.rstrip() for line in f_in]
@@ -1526,16 +1626,11 @@ class BoreschAnalysis(FEAnalysisBase):
                     f"Expected at least 6 Boresch restraint lines tagged #{label} "
                     f"in {self.disangfile}, found {len(tr_lines)}"
                 )
-            r0 = _extract_r2_val(tr_lines[0])  # P1–L1 distance (target at r2)
-            a1_0 = _extract_r2_val(tr_lines[1])  # P2–P1–L1 angle
-            t1_0 = _extract_r2_val(tr_lines[2])  # P3–P2–P1–L1 dihedral
-            a2_0 = _extract_r2_val(tr_lines[3])  # P1–L1–L2 angle
-            t2_0 = _extract_r2_val(tr_lines[4])  # P2–P1–L1–L2 dihedral
-            t3_0 = _extract_r2_val(tr_lines[5])  # P1–L1–L2–L3 dihedral
-
-            fe_bd = self.fe_int(
-                r0, a1_0, t1_0, a2_0, t2_0, t3_0, self.k_r, self.k_a, self.temperature
-            )
+            values = [
+                _parse_amber_rst_float(_parse_amber_rst_line(line), "r2", line)
+                for line in tr_lines[:6]
+            ]
+            fe_bd = self.fe_int(*values, self.k_r, self.k_a, self.temperature)
             self.results["fe"] = fe_bd
             self.results["fe_error"] = 0.0
             logger.debug(f"Analytical release ligand TR: {fe_bd:.2f} kcal/mol")
@@ -1548,74 +1643,9 @@ class BoreschAnalysis(FEAnalysisBase):
 
     @staticmethod
     def fe_int(r1_0, a1_0, t1_0, a2_0, t2_0, t3_0, k_r, k_a, temperature):
-        """
-        Calculate the analytical free energy of boresch restraint.
-        from BAT.py
-        """
-        R = 1.987204118e-3  # kcal/mol-K, a.k.a. boltzman constant
-        beta = 1 / (temperature * R)
-        r1lb, r1ub, r1st = [0.0, 100.0, 0.0001]
-        a1lb, a1ub, a1st = [0.0, np.pi, 0.00005]
-        t1lb, t1ub, t1st = [-np.pi, np.pi, 0.00005]
-        a2lb, a2ub, a2st = [0.0, np.pi, 0.00005]
-        t2lb, t2ub, t2st = [-np.pi, np.pi, 0.00005]
-        t3lb, t3ub, t3st = [-np.pi, np.pi, 0.00005]
-
-        def dih_per(lb, ub, st, t_0):
-            drange = np.arange(lb, ub, st)
-            delta = drange - np.radians(t_0)
-            for i in range(0, len(delta)):
-                if delta[i] >= np.pi:
-                    delta[i] = delta[i] - (2 * np.pi)
-                if delta[i] <= -np.pi:
-                    delta[i] = delta[i] + (2 * np.pi)
-            return delta
-
-        def f_r1(val):
-            return (val**2) * np.exp(-beta * k_r * (val - r1_0) ** 2)
-
-        def f_a1(val):
-            return np.sin(val) * np.exp(-beta * k_a * (val - np.radians(a1_0)) ** 2)
-
-        def f_a2(val):
-            return np.sin(val) * np.exp(-beta * k_a * (val - np.radians(a2_0)) ** 2)
-
-        def f_t1(delta):
-            return np.exp(-beta * k_a * (delta) ** 2)
-
-        def f_t2(delta):
-            return np.exp(-beta * k_a * (delta) ** 2)
-
-        def f_t3(delta):
-            return np.exp(-beta * k_a * (delta) ** 2)
-
-        # Integrate translation and rotation
-        r1_int, a1_int, t1_int, a2_int, t2_int, t3_int = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-        intrange = np.arange(r1lb, r1ub, r1st)
-        r1_int = _trapezoid(f_r1(intrange), intrange)
-        intrange = np.arange(a1lb, a1ub, a1st)
-        a1_int = _trapezoid(f_a1(intrange), intrange)
-        intrange = dih_per(t1lb, t1ub, t1st, t1_0)
-        t1_int = _trapezoid(f_t1(intrange), intrange)
-        intrange = np.arange(a2lb, a2ub, a2st)
-        a2_int = _trapezoid(f_a2(intrange), intrange)
-        intrange = dih_per(t2lb, t2ub, t2st, t2_0)
-        t2_int = _trapezoid(f_t2(intrange), intrange)
-        intrange = dih_per(t3lb, t3ub, t3st, t3_0)
-        t3_int = _trapezoid(f_t3(intrange), intrange)
-        return (
-            R
-            * temperature
-            * np.log(
-                (1 / (8.0 * np.pi * np.pi))
-                * (1.0 / 1660.0)
-                * r1_int
-                * a1_int
-                * t1_int
-                * a2_int
-                * t2_int
-                * t3_int
-            )
+        """Standard-state release free energy in BATTER's Amber convention."""
+        return _external_restraint_release(
+            [r1_0, a1_0, t1_0, a2_0, t2_0, t3_0], k_r, k_a, temperature
         )
 
 
@@ -1666,53 +1696,40 @@ class ReducedExternalRestraintAnalysis(FEAnalysisBase):
 
     @staticmethod
     def fe_int(values, k_r, k_a, temperature):
-        R = 1.987204118e-3  # kcal/mol-K
-        beta = 1 / (temperature * R)
-        r1lb, r1ub, r1st = [0.0, 100.0, 0.0001]
-        a1lb, a1ub, a1st = [0.0, np.pi, 0.00005]
-        t1lb, t1ub, t1st = [-np.pi, np.pi, 0.00005]
+        if len(values) not in {3, 5}:
+            raise ValueError("Reduced external restraint correction requires 3 or 5 values.")
+        return _external_restraint_release(values, k_r, k_a, temperature)
 
-        def dih_per(lb, ub, st, t_0):
-            drange = np.arange(lb, ub, st)
-            delta = drange - np.radians(t_0)
-            for i in range(0, len(delta)):
-                if delta[i] >= np.pi:
-                    delta[i] = delta[i] - (2 * np.pi)
-                if delta[i] <= -np.pi:
-                    delta[i] = delta[i] + (2 * np.pi)
-            return delta
 
-        def f_r1(val):
-            return (val**2) * np.exp(-beta * k_r * (val - values[0]) ** 2)
+def _external_restraint_release(values, k_r, k_a, temperature):
+    """Integrate the restrained translational and orientational volume in Å³."""
+    kT = 1.987204118e-3 * temperature  # kcal/mol
+    if not all(math.isfinite(v) and v > 0 for v in (k_r, k_a, kT)):
+        raise ValueError("External restraint force constants and temperature must be positive.")
 
-        def f_a(val, target_degrees):
-            return np.sin(val) * np.exp(
-                -beta * k_a * (val - np.radians(target_degrees)) ** 2
-            )
+    # Integral from zero to infinity of r² exp[-a (r-r0)²].
+    a = k_r / kT
+    r0 = values[0]
+    radial = (
+        math.sqrt(math.pi / a) * (1.0 + math.erf(math.sqrt(a) * r0))
+        * (r0**2 + 0.5 / a) / 2.0
+        + r0 * math.exp(-a * r0**2) / (2.0 * a)
+    )
 
-        def f_t(delta):
-            return np.exp(-beta * k_a * (delta) ** 2)
+    # The periodic harmonic displacement spans [-π, π] for any target torsion.
+    # Integrating against the wrapped absolute angle would introduce a spurious
+    # negative interval where the angle jumps by 2π.
+    b = k_a / kT
+    torsion = math.sqrt(math.pi / b) * math.erf(math.pi * math.sqrt(b))
+    theta = np.linspace(0, np.pi, 62833)
+    volume = radial * torsion ** (len(values) // 2)
+    for angle in values[1:4:2]:
+        boltzmann = np.exp(-b * (theta - np.radians(angle)) ** 2)
+        volume *= _trapezoid(np.sin(theta) * boltzmann, theta)
 
-        intrange = np.arange(r1lb, r1ub, r1st)
-        product = _trapezoid(f_r1(intrange), intrange)
-        intrange = np.arange(a1lb, a1ub, a1st)
-        product *= _trapezoid(f_a(intrange, values[1]), intrange)
-        intrange = dih_per(t1lb, t1ub, t1st, values[2])
-        product *= _trapezoid(f_t(intrange), intrange)
-
-        denominator = 1660.0
-        if len(values) == 5:
-            intrange = np.arange(a1lb, a1ub, a1st)
-            product *= _trapezoid(f_a(intrange, values[3]), intrange)
-            intrange = dih_per(t1lb, t1ub, t1st, values[4])
-            product *= _trapezoid(f_t(intrange), intrange)
-            denominator *= 4.0 * np.pi
-        elif len(values) != 3:
-            raise ValueError(
-                "Reduced external restraint correction requires 3 or 5 values."
-            )
-
-        return R * temperature * np.log(product / denominator)
+    # Point, two-anchor, and full Boresch frames span 0, 2, and 3 rotations.
+    free_orientation = {3: 1.0, 5: 4.0 * np.pi, 6: 8.0 * np.pi**2}
+    return kT * np.log(volume / (1660.0 * free_orientation[len(values)]))
 
 
 def _disang_has_restraint_tag(disangfile: str | Path, tag: str) -> bool:
@@ -1803,6 +1820,7 @@ def analyze_lig_task(
 
     results_entries: List[str] = []
     LEN_FE_TIMESERIES = 10
+    solvent_legs = {}
 
     try:
         fe_values: List[float] = []
@@ -1949,6 +1967,11 @@ def analyze_lig_task(
                     dt=dt,
                     ntwx=ntwx,
                 )
+                # Check both solvent legs before combining or publishing a total.
+                if comp in {"f", "w"}:
+                    ana.get_mbar_data()
+                    solvent_legs[comp] = ana.results["dd_solvent_restraint_evidence"]
+                    _combine_dd_solvent_evidence(solvent_legs.values())
                 ana.run_analysis()
                 ana.plot_convergence(
                     save_path=f"{lig_path}/Results/{comp}_convergence.png",
@@ -2103,6 +2126,7 @@ def analyze_lig_task(
                 "backward_fe_value": fe_ts_backward_val.tolist(),
                 "backward_fe_std": fe_ts_backward_err.tolist(),
                 "components": component_timeseries,
+                **({"dd_solvent_restraint_evidence": solvent_legs} if solvent_legs else {}),
             },
             f,
             indent=2,
